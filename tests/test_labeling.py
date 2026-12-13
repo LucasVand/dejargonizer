@@ -22,12 +22,13 @@ def test_split_filter_only_labels_requested_records(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "dejargonizer.labeling._cloudflare_target",
-        lambda source, labeling: f"Simple {source}",
+        lambda source, **kwargs: f"Simple {source}",
     )
     label_records(
         source,
         output,
-        {"labeling": {"provider": "cloudflare", "model": "test", "prompt_version": "v1"}},
+        provider="cloudflare",
+        model="test",
         split_filter="validation",
     )
     rows = [json.loads(line) for line in output.read_text().splitlines()]
@@ -45,7 +46,11 @@ def test_ollama_target_parses_chat_response(monkeypatch):
     monkeypatch.setattr("httpx.post", lambda *args, **kwargs: Response())
     assert _ollama_target(
         "A technical sentence.",
-        {"endpoint": "http://ollama.test", "model": "test-model"},
+        endpoint="http://ollama.test",
+        model="test-model",
+        temperature=0.2,
+        max_tokens=300,
+        timeout=300,
     ) == "A simple explanation."
 
 
@@ -83,12 +88,13 @@ def test_labeling_ignores_malformed_existing_output(tmp_path, monkeypatch):
     output.write_text("\nnot valid json\n")
     monkeypatch.setattr(
         "dejargonizer.labeling._cloudflare_target",
-        lambda source, labeling: f"Simple {source}",
+        lambda source, **kwargs: f"Simple {source}",
     )
     label_records(
         source,
         output,
-        {"labeling": {"provider": "cloudflare", "model": "test", "prompt_version": "v1"}},
+        provider="cloudflare",
+        model="test",
     )
     rows = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
     assert rows[-1]["target"] == "Simple Source text for validation."

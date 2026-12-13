@@ -9,18 +9,9 @@ import json
 import random
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
-
-
-def load_config(path: str | Path) -> dict[str, Any]:
-    import yaml
-
-    with Path(path).open() as file:
-        config = yaml.safe_load(file)
-    if not isinstance(config, dict):
-        raise ValueError("Configuration must be a YAML object")
-    return config
+from . import DEFAULT_MAX_TOKENS
 
 
 def _text(record: dict[str, Any]) -> str:
@@ -38,25 +29,16 @@ def _stable_id(record: dict[str, Any], text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def _eligible(text: str, config: dict[str, Any]) -> bool:
-    words = text.split()
-    dataset_config = config["dataset"]
-    return (
-        dataset_config["min_words"] <= len(words) <= dataset_config["max_words"]
-        and len(words) <= int(dataset_config["max_source_tokens"])
-    )
-
-
 def _sentences(text: str) -> list[str]:
     """Split ordinary prose without downloading or requiring a full NLP model."""
     return [part.strip() for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text) if part.strip()]
 
 
-def _quota_targets(sample_size: int, percentages: list[float]) -> list[int]:
-    if len(percentages) != 9 or any(value < 0 for value in percentages):
-        raise ValueError("chunks.quota_percentages must contain 9 non-negative values")
+def _quota_targets(sample_size: int, percentages: Sequence[float]) -> list[int]:
+    if len(percentages) != 9 or not all(0 <= value <= 100 for value in percentages):
+        raise ValueError("quota percentages must contain 9 values between 0 and 100")
     if abs(sum(percentages) - 100) > 0.01:
-        raise ValueError("chunks.quota_percentages must total 100")
+        raise ValueError("quota percentages must total 100")
     raw = [sample_size * value / 100 for value in percentages]
     targets = [int(value) for value in raw]
     for index in sorted(range(9), key=lambda item: raw[item] - targets[item], reverse=True):
@@ -68,14 +50,10 @@ def _quota_targets(sample_size: int, percentages: list[float]) -> list[int]:
 
 def _select_quota_chunk(
     record: dict[str, Any],
-    config: dict[str, Any],
+    max_sentences: int,
     remaining: list[int],
 ) -> dict[str, Any] | None:
-    chunks = config["dataset"].get("chunks", {})
-    if not chunks.get("enabled", False):
-        return record
     sentences = _sentences(record["source"])
-    max_sentences = int(chunks.get("max_sentences", 8))
     eligible_lengths = [length for length in range(1, max_sentences + 1) if len(sentences) >= length]
     eligible_categories = [length - 1 for length in eligible_lengths] + [8]
     category = max(eligible_categories, key=lambda item: remaining[item])
@@ -111,43 +89,49 @@ def _select_quota_chunk(
     }
 
 
-def stream_pilot(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Read at most max_scan_records remotely and return at most sample_size records.
-
-    This function deliberately rejects non-streaming access and requires both bounds.
-    """
-    dataset_config = config["dataset"]
-    sample_size = int(dataset_config["sample_size"])
-    max_scan = int(dataset_config["max_scan_records"])
-    offset = int(dataset_config.get("offset", 0))
+def stream_pilot(
+    *,
+    dataset: str,
+    split: str,
+    revision: str | None,
+    sample_size: int,
+    max_scan_records: int,
+    max_source_tokens: int,
+    min_words: int,
+    max_words: int,
+    seed: int,
+    shuffle_buffer: int,
+    offset: int = 0,
+    max_sentences: int = 8,
+    quota_percentages: Sequence[float] | None = None,
+) -> list[dict[str, Any]]:
+    """Return a bounded sample from a bounded scan of a streamed dataset."""
     if offset < 0:
-        raise ValueError("dataset.offset must be non-negative")
-    if sample_size < 1 or max_scan < sample_size:
-        raise ValueError("sample_size must be positive and no greater than max_scan_records")
-    if not dataset_config.get("max_source_tokens"):
-        raise ValueError("dataset.max_source_tokens is required")
+        raise ValueError("--offset must be non-negative")
+    if sample_size < 1 or max_scan_records < sample_size:
+        raise ValueError("--sample-size must be positive and no greater than --max-scan-records")
+    if max_source_tokens < 1 or not 0 <= min_words <= max_words:
+        raise ValueError("word limits must be ordered and --max-source-tokens must be positive")
+    if shuffle_buffer < 1:
+        raise ValueError("--shuffle-buffer must be positive")
+    if not 1 <= max_sentences <= 8:
+        raise ValueError("--max-sentences must be between 1 and 8")
+    remaining = (
+        _quota_targets(sample_size, quota_percentages)
+        if quota_percentages is not None
+        else []
+    )
 
     from datasets import load_dataset
 
-    stream = load_dataset(
-        dataset_config["name"],
-        split=dataset_config["split"],
-        revision=dataset_config.get("revision"),
-        streaming=True,
-    )
+    stream = load_dataset(dataset, split=split, revision=revision, streaming=True)
     if hasattr(stream, "shuffle"):
-        stream = stream.shuffle(
-            seed=int(dataset_config["seed"]),
-            buffer_size=int(dataset_config["shuffle_buffer"]),
-        )
+        stream = stream.shuffle(seed=seed, buffer_size=shuffle_buffer)
 
     selected: list[dict[str, Any]] = []
-    chunking_enabled = config["dataset"].get("chunks", {}).get("enabled", False)
-    remaining = _quota_targets(
-        sample_size,
-        config["dataset"].get("chunks", {}).get("quota_percentages", [100]),
-    ) if chunking_enabled else []
     eligible_count = 0
+    word_limit = min(max_words, max_source_tokens)
+    max_scan = max_scan_records
     progress_interval = max(1, min(100, max_scan // 20))
     print(
         f"Streaming dataset: selecting {sample_size} records; "
@@ -166,7 +150,8 @@ def stream_pilot(config: dict[str, Any]) -> list[dict[str, Any]]:
                     flush=True,
                 )
             continue
-        if not _eligible(text, config):
+        word_count = len(text.split())
+        if not min_words <= word_count <= word_limit:
             if scanned % progress_interval == 0:
                 print(
                     f"Progress: scanned {scanned}/{max_scan}; "
@@ -184,8 +169,8 @@ def stream_pilot(config: dict[str, Any]) -> list[dict[str, Any]]:
                 if key in record
             },
         }
-        if chunking_enabled:
-            chunk = _select_quota_chunk(base_record, config, remaining)
+        if remaining:
+            chunk = _select_quota_chunk(base_record, max_sentences, remaining)
             if chunk is None:
                 continue
             selected.append(chunk)
@@ -222,7 +207,16 @@ def split_records(records: list[dict[str, Any]], seed: int) -> list[dict[str, An
     return records
 
 
-def write_pilot(records: Iterable[dict[str, Any]], output_dir: str | Path, config: dict[str, Any]) -> Path:
+def write_pilot(
+    records: Iterable[dict[str, Any]],
+    output_dir: str | Path,
+    *,
+    dataset: str,
+    revision: str | None,
+    max_scan_records: int,
+    offset: int,
+    seed: int,
+) -> Path:
     records = list(records)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -236,12 +230,12 @@ def write_pilot(records: Iterable[dict[str, Any]], output_dir: str | Path, confi
     manifest.write_text(
         json.dumps(
             {
-                "dataset": config["dataset"]["name"],
-                "revision": config["dataset"].get("revision"),
+                "dataset": dataset,
+                "revision": revision,
                 "sample_size": record_count,
-                "max_scan_records": config["dataset"]["max_scan_records"],
-                "offset": config["dataset"].get("offset", 0),
-                "seed": config["dataset"]["seed"],
+                "max_scan_records": max_scan_records,
+                "offset": offset,
+                "seed": seed,
             },
             indent=2,
         )
@@ -250,12 +244,77 @@ def write_pilot(records: Iterable[dict[str, Any]], output_dir: str | Path, confi
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/pilot.yaml")
+    parser = argparse.ArgumentParser(
+        description="Stream and sample arXiv abstracts.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--dataset", default="common-pile/arxiv_abstracts", help="Dataset name")
+    parser.add_argument("--split", default="train", help="Upstream dataset split to stream")
+    parser.add_argument("--revision", default="main", help="Upstream dataset revision")
+    parser.add_argument("--output-dir", default="data", help="Directory for interim output")
+    parser.add_argument("--offset", type=int, default=200_000, help="Stream records to skip")
+    parser.add_argument("--sample-size", type=int, default=20_000, help="Maximum records to keep")
+    parser.add_argument(
+        "--max-scan-records", type=int, default=200_000, help="Maximum records to scan after offset"
+    )
+    parser.add_argument(
+        "--max-source-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="Approximate word-based token limit",
+    )
+    parser.add_argument("--min-words", type=int, default=50, help="Minimum words per abstract")
+    parser.add_argument("--max-words", type=int, default=500, help="Maximum words per abstract")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for shuffling and local splits")
+    parser.add_argument(
+        "--shuffle-buffer", type=int, default=1000, help="Streaming shuffle buffer size"
+    )
+    parser.add_argument(
+        "--chunks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply sentence-length quotas",
+    )
+    parser.add_argument(
+        "--max-sentences", type=int, default=8, help="Maximum sentences in a partial abstract"
+    )
+    parser.add_argument(
+        "--quota-percentages",
+        type=float,
+        nargs=9,
+        default=[11.11] * 8 + [11.12],
+        metavar="PCT",
+        help="Percentages for lengths 1 through 8 and full abstracts, in that order",
+    )
     args = parser.parse_args()
-    config = load_config(args.config)
-    records = split_records(stream_pilot(config), int(config["dataset"]["seed"]))
-    path = write_pilot(records, config["dataset"]["output_dir"], config)
+    try:
+        sample = stream_pilot(
+            dataset=args.dataset,
+            split=args.split,
+            revision=args.revision,
+            sample_size=args.sample_size,
+            max_scan_records=args.max_scan_records,
+            max_source_tokens=args.max_source_tokens,
+            min_words=args.min_words,
+            max_words=args.max_words,
+            seed=args.seed,
+            shuffle_buffer=args.shuffle_buffer,
+            offset=args.offset,
+            max_sentences=args.max_sentences,
+            quota_percentages=args.quota_percentages if args.chunks else None,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    records = split_records(sample, args.seed)
+    path = write_pilot(
+        records,
+        args.output_dir,
+        dataset=args.dataset,
+        revision=args.revision,
+        max_scan_records=args.max_scan_records,
+        offset=args.offset,
+        seed=args.seed,
+    )
     print(f"Wrote {len(records)} bounded pilot records to {path}")
 
 

@@ -1,4 +1,7 @@
 [console_scripts]
+check-similarity = dejargonizer.similarity:main
+check-training-device = dejargonizer.train:check_device
+combine-pairs = dejargonizer.combine_pairs:main
 dejargonizer = dejargonizer.inference:main
 dejargonizer-combine-pairs = dejargonizer.combine_pairs:main
 dejargonizer-data = dejargonizer.data:main
@@ -8,3 +11,10 @@ dejargonizer-prompt = dejargonizer.prompt:main
 dejargonizer-similarity = dejargonizer.similarity:main
 dejargonizer-train = dejargonizer.train:main
 dejargonizer-verify-pairs = dejargonizer.verify_pairs:main
+evaluate = dejargonizer.evaluate:pilot_main
+fetch-data = dejargonizer.data:main
+generate-pairs = dejargonizer.labeling:main
+prompt = dejargonizer.prompt:main
+simplify = dejargonizer.inference:main
+train = dejargonizer.train:pilot_main
+verify-pairs = dejargonizer.verify_pairs:pilot_main

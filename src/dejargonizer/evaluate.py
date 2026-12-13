@@ -149,18 +149,28 @@ def evaluate_file(
     return result
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input", default="data/labeled/pilot.jsonl")
+def main(*, default_input: str = "data/labeled/pilot.jsonl") -> None:
+    parser = argparse.ArgumentParser(
+        description="Evaluate a trained model on accepted test pairs."
+    )
+    parser.add_argument(
+        "--input", default=default_input, help="Pair JSONL file (default: %(default)s)"
+    )
     parser.add_argument("--checkpoint", default="artifacts/t5-small-pilot")
     parser.add_argument("--progress-interval", type=int, default=10)
     args = parser.parse_args()
+    if not Path(args.input).is_file():
+        parser.exit(1, f"error: labeled dataset not found: {args.input}\n")
     print(
         json.dumps(
             evaluate_file(args.input, args.checkpoint, args.progress_interval),
             indent=2,
         )
     )
+
+
+def pilot_main() -> None:
+    main(default_input="data/combined/pilot.jsonl")
 
 
 if __name__ == "__main__":

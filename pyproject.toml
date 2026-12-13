@@ -19,13 +19,24 @@ dependencies = [
   "sacrebleu>=2.4,<3",
   "rouge-score>=0.1,<1",
   "textstat>=0.7,<1",
-  "pyyaml>=6,<7",
+  "python-dotenv>=1,<2",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
 
 [project.scripts]
+fetch-data = "dejargonizer.data:main"
+generate-pairs = "dejargonizer.labeling:main"
+check-similarity = "dejargonizer.similarity:main"
+verify-pairs = "dejargonizer.verify_pairs:pilot_main"
+combine-pairs = "dejargonizer.combine_pairs:main"
+train = "dejargonizer.train:pilot_main"
+check-training-device = "dejargonizer.train:check_device"
+evaluate = "dejargonizer.evaluate:pilot_main"
+simplify = "dejargonizer.inference:main"
+prompt = "dejargonizer.prompt:main"
+
 dejargonizer-data = "dejargonizer.data:main"
 dejargonizer-label = "dejargonizer.labeling:main"
 dejargonizer-train = "dejargonizer.train:main"

@@ -6,199 +6,88 @@ Google's `t5-small`, and evaluates the resulting model.
 
 ## Setup
 
-Create or activate the project environment:
+Run these commands from the repository root.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install -e '.[dev]'
 ```
 
-Install the project:
+Installing the package adds the commands below to the virtual environment. Activate it in each
+new terminal and run the commands from the repository root to use the default paths.
+
+The dataset in `data/new/` uses Git LFS. After cloning, install Git LFS and run
+`git lfs pull` from the repository root to download it.
+
+## Commands
+
+Every command accepts `--help`. Use `python -m pytest` to run the unit tests.
+
+### `fetch-data`
+
+Streams and samples a bounded set of arXiv abstracts.
 
 ```bash
-.venv/bin/python -m pip install -e '.[dev]'
+fetch-data
 ```
 
-The scripts activate `.venv` themselves, so activating it manually is optional when using the
-shell scripts.
-
-## Configuration
-
-The main configuration file is `configs/pilot.yaml`.
-
-### Dataset settings
-
-```yaml
-dataset:
-  name: common-pile/arxiv_abstracts
-  split: train
-  revision: main
-  output_dir: data
-  sample_size: 10000
-  max_scan_records: 100000
-  max_source_tokens: 200
-  min_words: 50
-  max_words: 500
-  seed: 42
-  shuffle_buffer: 1000
-```
-
-- `name`, `split`, and `revision` identify the Hugging Face dataset.
-- `sample_size` is the maximum number of source records written locally.
-- `max_scan_records` is the maximum number of remote records examined. It must be at least
-  `sample_size`.
-- `offset` skips that many records in the deterministic shuffled stream before scanning. The
-  scan window is `[offset, offset + max_scan_records)`, which lets separate datasets use
-  non-overlapping windows.
-- `min_words` and `max_words` filter source abstracts.
-- `max_source_tokens` is an additional source-length safety limit.
-- `seed` and `shuffle_buffer` control deterministic streamed selection.
-
-The data loader always uses streaming mode. It never downloads or caches the complete arXiv
-dataset. Only the selected records are written to `data/interim/pilot.jsonl`.
-
-To create two disjoint source datasets with the same configuration, use separate config copies:
-
-```yaml
-# configs/pilot-a.yaml
-dataset:
-  offset: 0
-  sample_size: 10000
-  max_scan_records: 100000
-```
-
-```yaml
-# configs/pilot-b.yaml
-dataset:
-  offset: 100000
-  sample_size: 10000
-  max_scan_records: 100000
-```
-
-Run each config separately and write each result to a different output directory. Keep the same
-dataset revision, seed, shuffle buffer, filters, and quota settings. The second window begins
-after the first window's entire scan range, so selected records cannot overlap between the two
-datasets.
-
-### Sentence-length quotas
-
-The current configuration assigns one slice to each selected abstract:
-
-```yaml
-chunks:
-  enabled: true
-  max_sentences: 8
-  quota_percentages: [11.11, 11.11, 11.11, 11.11, 11.11, 11.11, 11.11, 11.11, 11.12]
-```
-
-The nine quota categories are, in order:
-
-1. one sentence
-2. two sentences
-3. three sentences
-4. four sentences
-5. five sentences
-6. six sentences
-7. seven sentences
-8. eight sentences
-9. the full abstract
-
-Each source abstract is used once. For a sentence category, one deterministic contiguous section
-is selected. The full abstract is used for the ninth category. The percentages must total 100%.
-If an abstract is too short for a requested category, the sampler uses another category that the
-abstract can satisfy.
-
-### Labeling settings
-
-```yaml
-labeling:
-  provider: ollama
-  endpoint: http://100.97.198.56:11434
-  model: llama3.1:8b
-  prompt_version: v1
-  temperature: 0.2
-  max_tokens: 300
-  timeout: 300
-```
-
-- `provider` is either `ollama` or `cloudflare`.
-- `endpoint` is used by Ollama and should point to an Ollama server reachable from this machine.
-- `model` must be installed on the selected provider.
-- `temperature` controls generation variability.
-- `max_tokens` limits the generated simplification length.
-- `timeout` is the HTTP timeout in seconds for Ollama.
-
-For Cloudflare, set `provider: cloudflare` and use a Cloudflare model name. The ignored local
-`start.sh` file must export `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
-
-### Training settings
-
-```yaml
-model:
-  checkpoint: t5-small
-  max_input_tokens: 512
-  max_target_tokens: 256
-
-training:
-  output_dir: artifacts/t5-small-pilot
-  learning_rate: 0.0003
-  epochs: 3
-  batch_size: 1
-  gradient_accumulation_steps: 16
-  seed: 42
-```
-
-The model and tokenizer are saved to `training.output_dir`. Intermediate Trainer checkpoints
-are saved under that directory as `checkpoint-*`.
-
-## Scripts
-
-### `generate_data.sh`
-
-Creates the bounded source dataset:
-
-```bash
-./generate_data.sh
-```
-
-It activates `.venv`, reads `configs/pilot.yaml`, streams arXiv, reports scanning progress, and
-writes:
+The default run skips 200,000 records in the deterministic shuffled stream, scans up to
+200,000 more, and keeps up to 20,000. It writes these files under `--output-dir` (`data` by default).
 
 ```text
 data/interim/pilot.jsonl
 data/interim/manifest.json
 ```
 
-### `generate_pairs.sh`
+Use `--dataset`, `--split`, and `--revision` to select the upstream dataset.
+`--min-words`, `--max-words`, and the word-based `--max-source-tokens` limit abstract length.
+`--max-source-tokens` defaults to 512.
+The command assigns the sampled records to local train, validation, and test splits.
+
+By default, the sampler uses approximately equal quotas for slices of one through eight
+sentences and for full abstracts. `--no-chunks` keeps full abstracts. To tune chunking, pass
+`--max-sentences` or use `--quota-percentages` with nine percentages that sum to 100, one for
+each sentence count from one through eight and one for full abstracts.
+
+Use a different output directory and a non-overlapping scan window for each sample. Keep
+the dataset revision, seed, and shuffle buffer the same.
+
+```bash
+fetch-data --offset 0 --sample-size 1000 --max-scan-records 10000 --output-dir data/pilot-a
+fetch-data --offset 10000 --sample-size 1000 --max-scan-records 10000 --output-dir data/pilot-b
+```
+
+### `generate-pairs`
 
 Generates simplified source/target pairs. It is resumable: existing records are identified by
 source hash and skipped.
 
-Using the configured provider:
+By default, the command uses Ollama at `http://localhost:11434` with `llama3.1:8b`.
 
 ```bash
-./generate_pairs.sh
+generate-pairs
 ```
 
-Only validation records:
+Use `--split train`, `--validation`, or `--test` to label one split.
 
 ```bash
-./generate_pairs.sh --validation
+generate-pairs --validation
+generate-pairs --test
 ```
 
-Only test records:
+Select a different Ollama endpoint or model with CLI options.
 
 ```bash
-./generate_pairs.sh --test
+generate-pairs --endpoint http://localhost:11434 --model llama3.1:8b --timeout 300
 ```
 
-Force Ollama regardless of the configured provider:
+For Cloudflare, pass `--provider cloudflare --model MODEL_NAME`. Set
+`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in your environment or in an ignored `.env`
+file at the repository root. Environment variables take precedence over values in the file.
 
-```bash
-./generate_pairs.sh --ollama
-./generate_pairs.sh --validation --ollama
-./generate_pairs.sh --test --ollama
-```
+`--temperature` and `--max-tokens` control generation. The token limit defaults to 512.
+Use `--prompt-version` to set the prompt version recorded with each pair.
 
 Generated labels are appended to:
 
@@ -211,12 +100,12 @@ validation issues. A failed request is recorded with `issues: ["labeling_error"]
 script currently treats that recorded hash as already handled, so remove the failed record or
 create a cleaned output before retrying it.
 
-### `check_similarity.sh`
+### `check-similarity`
 
 Checks the labeled source/target pairs with Sentence Transformers:
 
 ```bash
-./check_similarity.sh
+check-similarity
 ```
 
 It compares the original source with the generated target, not the fine-tuned T5 output. It
@@ -226,25 +115,27 @@ prints every pair below the threshold and writes:
 data/labeled/similarity.json
 ```
 
-### `verify_pairs.sh`
+### `verify-pairs`
 
 Checks that the generated JSONL pair file is structurally valid:
 
 ```bash
-./verify_pairs.sh
+verify-pairs
 ```
 
-The checker validates JSON syntax, required fields, field types, valid split names, non-empty
-source and target text, source hashes, duplicate IDs, and malformed records. It exits with a
-nonzero status and reports line numbers when the file is broken.
+By default, it writes `data/labeled/pilot.repaired.jsonl`, omits exact duplicate records from
+the copy, and validates the copy. Pass `--input data/labeled/pilot.jsonl` to check the original
+directly. The checker validates JSON syntax, required fields, field types, split names,
+non-empty source and target text, source hashes, and duplicate IDs. It exits with a nonzero
+status and reports line numbers when it finds errors.
 
-### `combine_pairs.sh`
+### `combine-pairs`
 
 Combines generated pair files into one output file without modifying either input:
 
 ```bash
-./combine_pairs.sh data/labeled/pilot-a.jsonl data/labeled/pilot-b.jsonl \
-  --output data/labeled/pilot-combined.jsonl
+combine-pairs data/labeled/pilot-a.jsonl data/labeled/pilot-b.jsonl \
+  --output data/combined/pilot.jsonl
 ```
 
 Inputs are checked before combining. When records share an ID or source hash, the first occurrence
@@ -252,34 +143,46 @@ wins: duplicates later in the same file or in later input files are skipped, eve
 targets differ. Malformed records and other invalid pair-file errors stop the merge without
 replacing the output.
 
-### `train_model.sh`
+### `train`
 
-Fine-tunes T5-small:
+Fine-tunes T5 on accepted training and validation pairs.
 
 ```bash
-./train_model.sh
+train
 ```
 
-It uses accepted records (`issues: []`) from the train and validation splits. The final model is
-saved to:
+The default input is `data/combined/pilot.jsonl`, and the default base model is `t5-small`.
+Pass `--input`, `--model`, or `--output-dir` to override these choices. By default, the
+model and tokenizer are saved to `artifacts/t5-small-pilot/`, with intermediate checkpoints
+under `checkpoint-*`.
 
-```text
-artifacts/t5-small-pilot/
+```bash
+train --input data/labeled/pilot.jsonl --output-dir artifacts/custom \
+  --epochs 2 --batch-size 2 --gradient-accumulation-steps 8
 ```
 
-Training requires accepted train and validation pairs. Test pairs are not required to start
-training, but are needed for an unbiased final evaluation.
+Use `--learning-rate` and `--seed` to adjust training. `--max-input-tokens` and
+`--max-target-tokens` both default to 512. Hold out test pairs for final evaluation.
 
-### `test.sh`
+### `check-training-device`
+
+Shows which device Transformers will use for training and reports MPS and CUDA availability.
+
+```bash
+check-training-device
+```
+
+### `evaluate`
 
 Evaluates the saved model on accepted test pairs:
 
 ```bash
-./test.sh
+evaluate
 ```
 
-It runs SARI and several quality checks through `dejargonizer-evaluate`. Generate test pairs first
-with `./generate_pairs.sh --test`. The JSON output includes:
+It runs SARI and several quality checks on accepted test pairs in `data/combined/pilot.jsonl`.
+Pass `--input` to select another pair file. Generate any missing test pairs with
+`generate-pairs --test`. The JSON output includes:
 
 - SARI for edit quality against the generated reference simplifications.
 - Source, prediction, and reference Flesch readability scores.
@@ -292,15 +195,24 @@ with `./generate_pairs.sh --test`. The JSON output includes:
 No single metric proves that a rewrite preserves meaning. Review examples with low number
 preservation or low reference overlap alongside the aggregate scores.
 
-### `simplify.sh`
+### `simplify`
 
 Runs the saved model on one input:
 
 ```bash
-./simplify.sh "A core challenge of multi-robot interactions is collision avoidance"
+simplify "A core challenge of multi-robot interactions is collision avoidance"
 ```
 
-The checkpoint is loaded from `artifacts/t5-small-pilot`.
+The checkpoint is loaded from `artifacts/t5-small-pilot`. Inference accepts up to 512 input
+tokens and generates up to 512 new tokens per rewrite.
+
+### `prompt`
+
+Starts an interactive session with the same checkpoint.
+
+```bash
+prompt
+```
 
 ## Restarting and rebuilding data
 
@@ -309,23 +221,23 @@ The checkpoint is loaded from `artifacts/t5-small-pilot`.
 Run the same command again:
 
 ```bash
-./generate_pairs.sh
+generate-pairs
 ```
 
 It skips source hashes already present and continues with pending records. To resume only a
 specific split:
 
 ```bash
-./generate_pairs.sh --validation
-./generate_pairs.sh --test
+generate-pairs --validation
+generate-pairs --test
 ```
 
 With Ollama:
 
 ```bash
-./generate_pairs.sh --ollama
-./generate_pairs.sh --validation --ollama
-./generate_pairs.sh --test --ollama
+generate-pairs --ollama
+generate-pairs --validation --ollama
+generate-pairs --test --ollama
 ```
 
 ### Relabel existing source records
@@ -336,12 +248,12 @@ only the labeled outputs:
 ```bash
 rm -f data/labeled/pilot.jsonl
 rm -f data/labeled/similarity.json
-./generate_pairs.sh
+generate-pairs
 ```
 
 ### Create a completely new source dataset
 
-To apply changed dataset, filtering, quota, or sampling configuration:
+To apply new dataset, filtering, quota, or sampling options:
 
 ```bash
 rm -f data/interim/pilot.jsonl
@@ -354,10 +266,10 @@ rm -rf artifacts/t5-small-pilot
 Then recreate the source records and labels:
 
 ```bash
-./generate_data.sh
-./generate_pairs.sh
-./generate_pairs.sh --validation
-./generate_pairs.sh --test
+fetch-data
+generate-pairs
+generate-pairs --validation
+generate-pairs --test
 ```
 
 Only remove `artifacts/t5-small-pilot` if you also want to discard the old trained model. The
@@ -366,34 +278,34 @@ Only remove `artifacts/t5-small-pilot` if you also want to discard the old train
 ## Typical end-to-end workflow
 
 ```bash
-# 1. Configure configs/pilot.yaml.
-./generate_data.sh
+# 1. Stream and sample abstracts.
+fetch-data
 
-# 2. Generate all train pairs, then the held-out splits.
-./generate_pairs.sh
-./generate_pairs.sh --validation
-./generate_pairs.sh --test
+# 2. Generate train pairs, then the held-out splits.
+generate-pairs --split train
+generate-pairs --validation
+generate-pairs --test
 
 # 3. Review semantic similarity of labels.
-./check_similarity.sh
+check-similarity
 
-# 4. Fine-tune T5-small.
-./train_model.sh
+# 4. Fine-tune T5-small on this run's pair file.
+train --input data/labeled/pilot.jsonl
 
 # 5. Evaluate and run inference.
-./test.sh
-./simplify.sh "Technical text to simplify"
+evaluate --input data/labeled/pilot.jsonl
+simplify "Technical text to simplify"
 ```
 
 ## Important files
 
 ```text
-configs/pilot.yaml                 Main configuration
 data/interim/pilot.jsonl           Streamed source records
 data/labeled/pilot.jsonl           Source/target training pairs
 data/labeled/similarity.json       Label similarity report
+data/combined/pilot.jsonl          Combined pairs used by train and evaluate
 artifacts/t5-small-pilot/          Trained model and checkpoints
-start.sh                           Local Cloudflare credentials; ignored by Git
+.env                               Local Cloudflare credentials (ignored by Git)
 ```
 
-Never commit `start.sh`, API tokens, generated datasets, model artifacts, or `.venv`.
+Never commit `.env`, API tokens, generated datasets, model artifacts, or `.venv`.

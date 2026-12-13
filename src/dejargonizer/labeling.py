@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
-from typing import Any
 
+from . import DEFAULT_MAX_TOKENS
 from .quality import clean_target, validate_target
 
 SYSTEM_PROMPT = """Rewrite the technical English aggressively for a general audience with no
@@ -57,7 +59,9 @@ def _performance_message(
     )
 
 
-def _cloudflare_target(source: str, labeling: dict[str, Any]) -> str:
+def _cloudflare_target(
+    source: str, *, model: str, temperature: float, max_tokens: int, timeout: float
+) -> str:
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     api_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if not account_id or not api_token:
@@ -67,17 +71,17 @@ def _cloudflare_target(source: str, labeling: dict[str, Any]) -> str:
     import httpx
 
     response = httpx.post(
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{labeling['model']}",
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
         headers={"Authorization": f"Bearer {api_token}"},
         json={
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": source},
             ],
-            "temperature": float(labeling["temperature"]),
-            "max_tokens": int(labeling["max_tokens"]),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
         },
-        timeout=120,
+        timeout=timeout,
     )
     response.raise_for_status()
     payload = response.json()
@@ -89,25 +93,32 @@ def _cloudflare_target(source: str, labeling: dict[str, Any]) -> str:
     return target.strip()
 
 
-def _ollama_target(source: str, labeling: dict[str, Any]) -> str:
+def _ollama_target(
+    source: str,
+    *,
+    endpoint: str,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+) -> str:
     import httpx
 
-    endpoint = labeling.get("endpoint", "http://100.97.198.56:11434").rstrip("/")
     response = httpx.post(
-        f"{endpoint}/api/chat",
+        f"{endpoint.rstrip('/')}/api/chat",
         json={
-            "model": labeling["model"],
+            "model": model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": source},
             ],
             "stream": False,
             "options": {
-                "temperature": float(labeling.get("temperature", 0.2)),
-                "num_predict": int(labeling.get("max_tokens", 300)),
+                "temperature": temperature,
+                "num_predict": max_tokens,
             },
         },
-        timeout=float(labeling.get("timeout", 300)),
+        timeout=timeout,
     )
     response.raise_for_status()
     payload = response.json()
@@ -121,12 +132,34 @@ def _ollama_target(source: str, labeling: dict[str, Any]) -> str:
 def label_records(
     input_path: str | Path,
     output_path: str | Path,
-    config: dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+    prompt_version: str = "v1",
+    endpoint: str = "http://localhost:11434",
+    temperature: float = 0.2,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    timeout: float | None = None,
     split_filter: str | None = None,
 ) -> None:
-    labeling = config["labeling"]
-    provider = labeling.get("provider", "cloudflare").lower()
-    if provider not in {"cloudflare", "ollama"}:
+    if provider == "ollama":
+        generate_target = partial(
+            _ollama_target,
+            endpoint=endpoint,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=300 if timeout is None else timeout,
+        )
+    elif provider == "cloudflare":
+        generate_target = partial(
+            _cloudflare_target,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=120 if timeout is None else timeout,
+        )
+    else:
         raise ValueError(f"Unsupported labeling provider: {provider}")
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -180,11 +213,7 @@ def label_records(
                 flush=True,
             )
             try:
-                target = (
-                    _ollama_target(record["source"], labeling)
-                    if provider == "ollama"
-                    else _cloudflare_target(record["source"], labeling)
-                )
+                target = generate_target(record["source"])
                 target = clean_target(target)
                 issues = validate_target(record["source"], target)
             except Exception as error:
@@ -201,8 +230,8 @@ def label_records(
                     "target": "",
                     "source_hash": source_hash,
                     "label_provider": provider,
-                    "label_model": labeling["model"],
-                    "prompt_version": labeling["prompt_version"],
+                    "label_model": model,
+                    "prompt_version": prompt_version,
                     "issues": ["labeling_error"],
                     "error": f"{type(error).__name__}: {error}",
                 }
@@ -227,8 +256,8 @@ def label_records(
                 "target": target,
                 "source_hash": source_hash,
                 "label_provider": provider,
-                "label_model": labeling["model"],
-                "prompt_version": labeling["prompt_version"],
+                "label_model": model,
+                "prompt_version": prompt_version,
                 "issues": issues,
             }
             target_file.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -255,20 +284,92 @@ def label_records(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input", default="data/interim/pilot.jsonl")
-    parser.add_argument("--output", default="data/labeled/pilot.jsonl")
-    parser.add_argument("--config", default="configs/pilot.yaml")
-    parser.add_argument("--split", choices=("train", "validation", "test"))
-    parser.add_argument("--provider", choices=("cloudflare", "ollama"))
+    parser = argparse.ArgumentParser(description="Generate simplified source/target pairs.")
+    parser.add_argument(
+        "--input",
+        default="data/interim/pilot.jsonl",
+        help="Source JSONL file (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--output",
+        default="data/labeled/pilot.jsonl",
+        help="Labelled JSONL file (default: %(default)s)",
+    )
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--split", choices=("train", "validation", "test"), help="Label one split")
+    split.add_argument(
+        "--validation", dest="split", action="store_const", const="validation",
+        help="Label only validation records",
+    )
+    split.add_argument(
+        "--test", dest="split", action="store_const", const="test",
+        help="Label only test records",
+    )
+    provider = parser.add_mutually_exclusive_group()
+    provider.add_argument(
+        "--provider", choices=("cloudflare", "ollama"), default="ollama",
+        help="Labeling provider (default: %(default)s)",
+    )
+    provider.add_argument(
+        "--ollama", dest="provider", action="store_const", const="ollama", help="Use Ollama"
+    )
+    parser.add_argument(
+        "--endpoint", default="http://localhost:11434", help="Ollama URL (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--model", help="Model name (defaults to llama3.1:8b for Ollama, required for Cloudflare)"
+    )
+    parser.add_argument(
+        "--prompt-version", default="v1", help="Prompt version recorded in pairs (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--temperature", type=float, default=0.2, help="Sampling temperature (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="Maximum target tokens (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--timeout", type=float, help="Request timeout in seconds (Ollama: 300, Cloudflare: 120)"
+    )
     args = parser.parse_args()
-    import yaml
 
-    with Path(args.config).open() as file:
-        config = yaml.safe_load(file)
-    if args.provider:
-        config["labeling"]["provider"] = args.provider
-    label_records(args.input, args.output, config, split_filter=args.split)
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be a non-negative finite value")
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        parser.error("--timeout must be a positive finite value")
+    if args.provider == "cloudflare":
+        if not args.model:
+            parser.error("--model is required when using Cloudflare")
+        from dotenv import load_dotenv
+
+        load_dotenv(".env", interpolate=False)
+        if not (
+            os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+            and os.environ.get("CLOUDFLARE_API_TOKEN")
+        ):
+            parser.exit(
+                1,
+                "Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN "
+                "in .env or the environment.\n",
+            )
+    print(f"Labeling provider: {args.provider}", flush=True)
+    label_records(
+        args.input,
+        args.output,
+        provider=args.provider,
+        model=args.model or "llama3.1:8b",
+        prompt_version=args.prompt_version,
+        endpoint=args.endpoint,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        timeout=args.timeout,
+        split_filter=args.split,
+    )
 
 
 if __name__ == "__main__":

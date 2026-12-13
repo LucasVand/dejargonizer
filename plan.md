@@ -37,8 +37,6 @@ dejargonizer/
 │   ├── interim/          # Filtered, deduplicated, split records
 │   ├── labeled/          # Cloudflare Workers AI-generated simplification pairs
 │   └── processed/        # Tokenizer-ready datasets
-├── configs/
-│   └── pilot.yaml        # Dataset, model, and training settings
 ├── src/
 │   └── dejargonizer/
 │       ├── data.py       # Streaming, bounded sampling, filtering, splitting, and formatting
@@ -49,7 +47,7 @@ dejargonizer/
 │       └── inference.py  # Single-text and batch inference
 ├── tests/
 ├── notebooks/            # Optional exploratory analysis only
-├── requirements.txt      # Or pyproject.toml
+├── pyproject.toml        # Dependencies and commands
 └── plan.md
 ```
 
@@ -74,7 +72,7 @@ The pipeline must:
 - Write only the selected records and their required metadata to `data/raw/` or `data/interim/`.
 - Use a deterministic selection strategy where the remote dataset supports reliable shuffling or
   where a documented bounded scan and seed-based selection is sufficient.
-- Refuse configurations that request the full dataset or omit a maximum record/token limit.
+- Reject sampling options that omit a maximum record or token limit.
 - Report the number of records and approximate source tokens read, retained, and discarded.
 - Keep temporary files bounded and remove partial artifacts after failed runs.
 
@@ -87,7 +85,7 @@ smaller than the full dataset.
 ### 4.1 Read the arXiv abstracts as a stream
 
 Use the Hugging Face `datasets` library in streaming mode to load the
-`common-pile/arxiv_abstracts` dataset. Confirm the dataset configuration, split names, and field
+`common-pile/arxiv_abstracts` dataset. Confirm the dataset variant, split names, and field
 names programmatically rather than hard-coding assumptions from the web viewer. Do not call a
 non-streaming load that downloads an Arrow/Parquet copy of the complete split.
 
@@ -97,7 +95,7 @@ Record:
 - Dataset license and usage requirements.
 - Source field used as the input abstract.
 - Any paper identifier or metadata retained for traceability.
-- Streaming configuration, maximum scan/record/token limits, and selection seed.
+- Streaming options, maximum scan, record and token limits, and selection seed.
 
 ### 4.2 Filter and normalize inputs
 
@@ -157,7 +155,7 @@ Use a system instruction that tells the model to:
 6. Keep the result concise but complete.
 7. Return only the simplified text in a strict structured response.
 
-Use a low-temperature configuration for consistency. Version the prompt and model settings. Do not ask the labeling model to summarize: the task is meaning-preserving simplification, and summaries may omit critical details.
+Use a low sampling temperature for consistency. Version the prompt and model settings. Do not ask the labeling model to summarize: the task is meaning-preserving simplification, and summaries may omit critical details.
 
 ### 5.3 Cost, reliability, and privacy controls
 
@@ -194,7 +192,7 @@ Use the Hugging Face Transformers and Datasets libraries with the `t5-small` che
 Before fine-tuning, run the labeled-data semantic check:
 
 ```bash
-dejargonizer-similarity \
+check-similarity \
   --input data/labeled/pilot.jsonl \
   --report data/labeled/similarity.json \
   --threshold 0.70
@@ -226,7 +224,7 @@ Start with a reproducible baseline:
 - Mixed precision when supported.
 - Early stopping based on validation loss and simplification metrics.
 - Best-checkpoint saving.
-- Logging of configuration, dataset revision, label model, prompt version, and code revision.
+- Logging of command-line options, dataset revision, label model, prompt version, and code revision.
 
 Use the validation set for model and hyperparameter selection. Do not repeatedly tune on the held-out human-reviewed test set.
 
@@ -309,7 +307,7 @@ Maintain a small versioned fixture dataset for fast tests. Keep full training an
 
 ## 11. Implementation milestones
 
-1. **Project setup:** Create the Python package, configuration system, environment-variable handling, and tests.
+1. **Project setup:** Create the Python package, command-line entry points, environment-variable handling, and tests.
 2. **Dataset inspection:** Stream only a bounded sample from the Hugging Face dataset, confirm schema/license, and implement filtering without downloading the full split.
 3. **Split and cache:** Produce deterministic pilot splits and a manifest with stable IDs and hashes; cache only those selected records.
 4. **Labeling pipeline:** Add the Cloudflare Workers AI client, versioned prompt, structured output parsing, retries, caching, and cost estimates.
@@ -336,7 +334,7 @@ The pilot is complete when:
 - A documented subset of arXiv abstracts has deterministic train/validation/test membership.
 - The pipeline demonstrably uses streaming/bounded access and never downloads or caches the entire dataset.
 - Every accepted training example has traceable source, target, model, prompt, and validation metadata.
-- T5-small fine-tunes successfully from a clean environment using the documented configuration.
+- T5-small fine-tunes successfully from a clean environment using the documented commands.
 - Evaluation includes SARI or an equivalent simplification metric, readability changes, and human ratings for meaning and clarity.
 - The trained checkpoint can be loaded through a Python API and CLI.
 - Known failure modes and limitations are documented, and the model is not presented as safe for unsupervised high-stakes rewriting.

@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import DEFAULT_MAX_TOKENS, SIMPLIFY_PREFIX
+
 
 def _process_peak_memory_mb() -> float:
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -57,8 +59,8 @@ class Dejargonizer:
     def simplify(
         self,
         text: str,
-        max_input_tokens: int = 512,
-        max_output_tokens: int = 256,
+        max_input_tokens: int = DEFAULT_MAX_TOKENS,
+        max_output_tokens: int = DEFAULT_MAX_TOKENS,
         return_metrics: bool = False,
         show_progress: bool = False,
     ) -> str | tuple[str, dict[str, float | int | str]]:
@@ -70,7 +72,7 @@ class Dejargonizer:
             print("Tokenizing input...", file=sys.stderr, flush=True)
         started = time.perf_counter()
         inputs = self.tokenizer(
-            f"aggressively simplify: {text.strip()}",
+            f"{SIMPLIFY_PREFIX}{text.strip()}",
             return_tensors="pt",
             truncation=True,
             max_length=max_input_tokens,
@@ -91,7 +93,7 @@ class Dejargonizer:
             outputs = self.model.generate(
                 **inputs,
                 num_beams=4,
-                max_new_tokens=min(max_output_tokens, 256),
+                max_new_tokens=min(max_output_tokens, DEFAULT_MAX_TOKENS),
                 length_penalty=1.0,
                 no_repeat_ngram_size=3,
                 repetition_penalty=1.2,
@@ -139,7 +141,7 @@ class Dejargonizer:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Simplify one piece of technical text.")
     parser.add_argument("text")
     parser.add_argument("--checkpoint", default="artifacts/t5-small-pilot")
     args = parser.parse_args()

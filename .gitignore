@@ -3,9 +3,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 data/*
+!data/new/
 data/raw/
 data/interim/
 data/labeled/
 data/processed/
 artifacts/
+.env
 start.sh
+*.log

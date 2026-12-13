@@ -14,6 +14,6 @@ Requires-Dist: evaluate<1,>=0.4
 Requires-Dist: sacrebleu<3,>=2.4
 Requires-Dist: rouge-score<1,>=0.1
 Requires-Dist: textstat<1,>=0.7
-Requires-Dist: pyyaml<7,>=6
+Requires-Dist: python-dotenv<2,>=1
 Provides-Extra: dev
 Requires-Dist: pytest<9,>=8; extra == "dev"

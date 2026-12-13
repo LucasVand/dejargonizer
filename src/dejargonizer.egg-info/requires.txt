@@ -9,7 +9,7 @@ evaluate<1,>=0.4
 sacrebleu<3,>=2.4
 rouge-score<1,>=0.1
 textstat<1,>=0.7
-pyyaml<7,>=6
+python-dotenv<2,>=1
 
 [dev]
 pytest<9,>=8

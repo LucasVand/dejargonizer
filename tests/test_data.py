@@ -25,21 +25,19 @@ def test_stream_pilot_uses_streaming_and_stops_at_sample(monkeypatch):
         return FakeStream()
 
     monkeypatch.setattr("datasets.load_dataset", fake_load_dataset)
-    config = {
-        "dataset": {
-            "name": "test",
-            "split": "train",
-            "revision": "main",
-            "sample_size": 2,
-            "max_scan_records": 5,
-            "max_source_tokens": 100,
-            "min_words": 2,
-            "max_words": 100,
-            "seed": 1,
-            "shuffle_buffer": 2,
-        }
-    }
-    assert len(stream_pilot(config)) == 2
+    records = stream_pilot(
+        dataset="test",
+        split="train",
+        revision="main",
+        sample_size=2,
+        max_scan_records=5,
+        max_source_tokens=100,
+        min_words=2,
+        max_words=100,
+        seed=1,
+        shuffle_buffer=2,
+    )
+    assert len(records) == 2
     assert calls[0]["streaming"] is True
 
 
@@ -59,20 +57,17 @@ def test_stream_pilot_applies_offset_before_selection(monkeypatch):
             return self
 
     monkeypatch.setattr("datasets.load_dataset", lambda *args, **kwargs: FakeStream())
-    config = {
-        "dataset": {
-            "name": "test",
-            "split": "train",
-            "revision": "main",
-            "sample_size": 2,
-            "max_scan_records": 2,
-            "offset": 4,
-            "max_source_tokens": 100,
-            "min_words": 2,
-            "max_words": 100,
-            "seed": 1,
-            "shuffle_buffer": 2,
-        }
-    }
-    records = stream_pilot(config)
+    records = stream_pilot(
+        dataset="test",
+        split="train",
+        revision="main",
+        sample_size=2,
+        max_scan_records=2,
+        offset=4,
+        max_source_tokens=100,
+        min_words=2,
+        max_words=100,
+        seed=1,
+        shuffle_buffer=2,
+    )
     assert [record["id"] for record in records] == ["4", "5"]

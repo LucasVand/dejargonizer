@@ -138,14 +138,22 @@ def repair_copy(input_path: str | Path, output_path: str | Path) -> dict[str, An
     }
 
 
-def main() -> int:
+def main(*, default_repair_copy: str | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify generated training-pair integrity.")
-    parser.add_argument("--input", default="data/labeled/pilot.jsonl")
+    default_input = "data/labeled/pilot.jsonl"
+    parser.add_argument("--input", help=f"Pair JSONL file (default: {default_input})")
+    repair_help = "Write a repaired copy. The input is never modified."
+    if default_repair_copy:
+        repair_help += f" With no --input, defaults to {default_repair_copy}."
     parser.add_argument(
         "--repair-copy",
-        help="Write a repaired copy; never modifies --input.",
+        help=repair_help,
     )
     args = parser.parse_args()
+    if args.input is None:
+        args.input = default_input
+        if args.repair_copy is None:
+            args.repair_copy = default_repair_copy
     if args.repair_copy:
         try:
             repair = repair_copy(args.input, args.repair_copy)
@@ -181,6 +189,10 @@ def main() -> int:
         return 0
     print("Pair integrity check failed.", file=sys.stderr)
     return 1
+
+
+def pilot_main() -> int:
+    return main(default_repair_copy="data/labeled/pilot.repaired.jsonl")
 
 
 if __name__ == "__main__":
