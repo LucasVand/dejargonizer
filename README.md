@@ -68,6 +68,16 @@ fetch-data data/interim/sample-a.jsonl --offset 0 --sample-size 1000 --max-scan-
 fetch-data data/interim/sample-b.jsonl --offset 10000 --sample-size 1000 --max-scan-records 10000
 ```
 
+### `check-overlap`
+
+Compare two or more fetch-data JSONL files. The command reports shared record IDs and shared
+paper IDs for every pair of files, so different chunks from the same abstract still count as
+paper overlap. Add `--show-ids` to list the matching IDs.
+
+```bash
+check-overlap data/interim/sample-a.jsonl data/interim/sample-b.jsonl --show-ids
+```
+
 ### `generate-pairs`
 
 Generates simplified source/target pairs. It is resumable: existing records are identified by

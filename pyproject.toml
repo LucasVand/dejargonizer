@@ -29,6 +29,7 @@ dev = ["pytest>=8,<9"]
 
 [project.scripts]
 fetch-data = "dejargonizer.fetch_data:main"
+check-overlap = "dejargonizer.check_overlap:main"
 generate-pairs = "dejargonizer.labeling:main"
 check-similarity = "dejargonizer.similarity:main"
 verify-pairs = "dejargonizer.verify_pairs:pilot_main"
