@@ -9,7 +9,7 @@ Build a text-to-text translation model that takes technical English, especially 
 - Explain or replace jargon where possible.
 - Avoid inventing facts, dropping important constraints, or making claims stronger than the source.
 
-The first model will be based on Google’s **T5-small** and fine-tuned for supervised simplification. Because the source dataset does not contain simplified references, Cloudflare Workers AI will generate the training targets from arXiv abstracts.
+The first model will be based on Google’s **T5-small** and fine-tuned for supervised simplification. Ollama generates the training targets from arXiv abstracts.
 
 ## 2. Initial scope and assumptions
 
@@ -35,24 +35,24 @@ dejargonizer/
 ├── data/
 │   ├── raw/              # Only the bounded pilot records; never the full source dataset
 │   ├── interim/          # Filtered, deduplicated, split records
-│   ├── labeled/          # Cloudflare Workers AI-generated simplification pairs
+│   ├── labeled/          # Ollama-generated simplification pairs
 │   └── processed/        # Tokenizer-ready datasets
 ├── src/
 │   └── dejargonizer/
-│       ├── data.py       # Streaming, bounded sampling, filtering, splitting, and formatting
-│       ├── labeling.py   # Cloudflare Workers AI labeling client and retry handling
+│       ├── fetch_data.py # Streaming, bounded sampling, filtering, splitting, and formatting
+│       ├── labeling.py   # Ollama labeling and endpoint scheduling
 │       ├── quality.py    # Validation and filtering of generated targets
 │       ├── train.py      # T5 fine-tuning entry point
 │       ├── evaluate.py   # Automated and readability evaluation
 │       └── inference.py  # Single-text and batch inference
 ├── tests/
+├── fetch-data.py         # Dataset fetching script
 ├── notebooks/            # Optional exploratory analysis only
 ├── pyproject.toml        # Dependencies and commands
 └── plan.md
 ```
 
-Do not commit API keys, raw credentials, or downloaded dataset artifacts. Store secrets in
-environment variables `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. The data pipeline must never download
+Do not commit credentials or downloaded dataset artifacts. The data pipeline must never download
 or cache the entire arXiv dataset.
 
 ## 4. Data acquisition and preparation
@@ -123,7 +123,7 @@ Suggested initial proportions:
 
 For the test split, generate targets only after the pipeline is stable, and retain a manually reviewed subset of at least 200 examples. This prevents tuning entirely against synthetic targets.
 
-## 5. Generate simplified targets with Cloudflare Workers AI
+## 5. Generate simplified targets with Ollama
 
 ### 5.1 Label schema
 
@@ -136,7 +136,7 @@ Store one JSON record per example with at least:
   "source": "Original technical abstract",
   "target": "Plain-English rewrite",
   "label_model": "configured-model-name",
-  "prompt_version": "v1",
+  "prompt_version": "v2",
   "status": "accepted"
 }
 ```
@@ -161,7 +161,7 @@ Use a low sampling temperature for consistency. Version the prompt and model set
 
 Implement:
 
-- Batched or rate-limited requests within provider limits.
+- One in-flight request per Ollama endpoint with a single output writer.
 - Exponential backoff for transient failures.
 - A bounded retry count and explicit failed-record output.
 - Caching keyed by source hash, prompt version, and model version.
@@ -309,8 +309,8 @@ Maintain a small versioned fixture dataset for fast tests. Keep full training an
 
 1. **Project setup:** Create the Python package, command-line entry points, environment-variable handling, and tests.
 2. **Dataset inspection:** Stream only a bounded sample from the Hugging Face dataset, confirm schema/license, and implement filtering without downloading the full split.
-3. **Split and cache:** Produce deterministic pilot splits and a manifest with stable IDs and hashes; cache only those selected records.
-4. **Labeling pipeline:** Add the Cloudflare Workers AI client, versioned prompt, structured output parsing, retries, caching, and cost estimates.
+3. **Split and cache:** Assign deterministic splits and stable IDs to the selected records, then save them as JSONL.
+4. **Labeling pipeline:** Add the Ollama client, versioned prompt, endpoint scheduling, and resumable JSONL output.
 5. **Label review:** Run quality checks and manually inspect a representative sample; revise the prompt before generating the full pilot labels.
 6. **Training baseline:** Fine-tune T5-small and save reproducible checkpoints and logs.
 7. **Evaluation:** Run automated metrics, readability analysis, and human evaluation on the held-out set.
@@ -324,8 +324,8 @@ Maintain a small versioned fixture dataset for fast tests. Keep full training an
 - **Domain mismatch:** arXiv abstracts cover many fields and may not represent the intended users. Track subject areas and evaluate by domain.
 - **Long inputs:** T5-small has practical context limits. Measure truncation and define a policy for long documents before exposing the model to users.
 - **Metric mismatch:** Better overlap or readability scores can coexist with worse writing. Use human evaluation and error analysis.
-- **API dependency and cost:** Label generation depends on an external provider. Cache every result, make the provider configurable, and preserve failed records for later retry.
-- **Dataset and model licensing:** Verify the dataset terms, T5 model terms, and Cloudflare Workers AI usage terms before redistributing generated labels or model artifacts.
+- **Labeling availability:** Label generation depends on the selected Ollama endpoints. Save completed results so interrupted runs can resume.
+- **Dataset and model licensing:** Verify the dataset and model terms before redistributing generated labels or model artifacts.
 
 ## 13. Definition of done for the pilot
 

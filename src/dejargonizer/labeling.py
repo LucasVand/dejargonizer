@@ -1,21 +1,29 @@
-"""Generate auditable silver labels with Cloudflare Workers AI or Ollama."""
+"""Generate auditable silver labels with Ollama."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import math
-import os
 import sys
 import time
-from functools import partial
+from collections import deque
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, TextIO
+
+import httpx
 
 from . import DEFAULT_MAX_TOKENS
 from .quality import clean_target, validate_target
 
-SYSTEM_PROMPT = """Rewrite the technical English aggressively for a general audience with no
+DEFAULT_ENDPOINT = "http://localhost:11434"
+DEFAULT_PROMPT_VERSION = "v2"
+
+SYSTEM_PROMPTS = {
+    "v1": """Rewrite the technical English aggressively for a general audience with no
 specialist background. Prefer familiar everyday words over technical vocabulary. Replace jargon
 with plain explanations whenever possible, and briefly explain technical terms that must remain.
 Break long or complicated sentences into short, direct sentences. Make the result substantially
@@ -25,7 +33,22 @@ summarize away important details.
 
 Your response must contain ONLY the rewritten plain-English text. Do not include an introduction,
 preface, explanation, heading, label, quotation marks, Markdown, code fences, or any statement
-such as "Here is the simplified version." Say nothing before or after the rewrite."""
+such as "Here is the simplified version." Say nothing before or after the rewrite.""",
+    "v2": """Rewrite the input for an adult with no background in the subject.
+
+Replace difficult words and phrases with familiar words or short explanations. Use a few simple
+words when a single word would lose precision. When a technical term is essential, explain it
+in plain English the first time it appears.
+
+“We assume the material is isotropic.” → “We assume the material has the same properties in every direction.”
+“The treatment may mitigate the effect.” → “The treatment may reduce the effect.”
+
+Preserve every claim, comparison, condition, and limitation. Keep uncertainty words such as
+“may” and “suggests.” Keep names, numbers, units, and equations accurate.
+
+Use short, direct sentences. Before answering, check that the main ideas are still present and
+that any remaining jargon is explained. Return only the rewritten text.""",
+}
 
 
 def _status_message(pending_count: int, total_count: int) -> str:
@@ -59,57 +82,22 @@ def _performance_message(
     )
 
 
-def _cloudflare_target(
-    source: str, *, model: str, temperature: float, max_tokens: int, timeout: float
-) -> str:
-    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
-    api_token = os.environ.get("CLOUDFLARE_API_TOKEN")
-    if not account_id or not api_token:
-        raise RuntimeError(
-            "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required for labeling"
-        )
-    import httpx
-
-    response = httpx.post(
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
-        headers={"Authorization": f"Bearer {api_token}"},
-        json={
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": source},
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        },
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    if not payload.get("success", False):
-        raise RuntimeError(f"Cloudflare Workers AI request failed: {payload.get('errors', payload)}")
-    target = payload.get("result", {}).get("response")
-    if not isinstance(target, str) or not target.strip():
-        raise RuntimeError(f"Cloudflare Workers AI returned no text: {payload}")
-    return target.strip()
-
-
-def _ollama_target(
+async def _ollama_target(
     source: str,
     *,
+    client: httpx.AsyncClient,
     endpoint: str,
     model: str,
+    prompt_version: str,
     temperature: float,
     max_tokens: int,
-    timeout: float,
 ) -> str:
-    import httpx
-
-    response = httpx.post(
-        f"{endpoint.rstrip('/')}/api/chat",
+    response = await client.post(
+        f"{endpoint}/api/chat",
         json={
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": SYSTEM_PROMPTS[prompt_version]},
                 {"role": "user", "content": source},
             ],
             "stream": False,
@@ -118,173 +106,223 @@ def _ollama_target(
                 "num_predict": max_tokens,
             },
         },
-        timeout=timeout,
     )
     response.raise_for_status()
     payload = response.json()
-    message = payload.get("message", {})
+    message = payload.get("message") if isinstance(payload, dict) else None
     target = message.get("content") if isinstance(message, dict) else None
     if not isinstance(target, str) or not target.strip():
-        raise RuntimeError(f"Ollama returned no text: {payload}")
+        raise ValueError("Ollama returned no label text")
     return target.strip()
+
+
+def _completed_hashes(output: Path) -> set[str]:
+    completed: set[str] = set()
+    if not output.exists():
+        return completed
+
+    valid_lines = []
+    needs_repair = False
+    with output.open("rb") as file:
+        for line_number, line in enumerate(file, start=1):
+            if not line.strip():
+                needs_repair = True
+                continue
+            try:
+                item = json.loads(line)
+                if not isinstance(item, dict) or not isinstance(item.get("source_hash"), str):
+                    raise ValueError("expected an object with a source hash")
+            except ValueError as error:
+                needs_repair = True
+                print(f"Warning: ignoring labeled-output line {line_number}: {error}", file=sys.stderr)
+                continue
+            completed.add(item["source_hash"])
+            valid_lines.append(line.rstrip(b"\r\n") + b"\n")
+            needs_repair |= not line.endswith(b"\n")
+
+    if needs_repair:
+        repaired = NamedTemporaryFile(mode="wb", dir=output.parent, delete=False)
+        temporary_path = Path(repaired.name)
+        try:
+            with repaired:
+                repaired.writelines(valid_lines)
+            temporary_path.replace(output)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    return completed
+
+
+async def _write_pending_labels(
+    pending: deque[tuple[str, dict[str, Any]]],
+    output: TextIO,
+    *,
+    endpoints: list[str],
+    model: str,
+    prompt_version: str,
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+    existing: int,
+) -> None:
+    started_at = time.monotonic()
+    total_pending = len(pending)
+    processed = 0
+    idle = deque(endpoints)
+    in_flight: dict[asyncio.Task[str], tuple[str, str, dict[str, Any]]] = {}
+
+    limits = httpx.Limits(max_connections=len(endpoints), max_keepalive_connections=len(endpoints))
+    async with httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False) as client:
+        try:
+            while pending or in_flight:
+                while idle and pending:
+                    endpoint = idle.popleft()
+                    source_hash, record = pending.popleft()
+                    task = asyncio.create_task(
+                        _ollama_target(
+                            record["source"],
+                            client=client,
+                            endpoint=endpoint,
+                            model=model,
+                            prompt_version=prompt_version,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
+                    )
+                    in_flight[task] = (endpoint, source_hash, record)
+
+                if not in_flight:
+                    raise RuntimeError(
+                        f"No Ollama endpoints available. "
+                        f"Rerun to process outstanding records ({len(pending)})."
+                    )
+                done, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    endpoint, source_hash, record = in_flight.pop(task)
+                    item = {
+                        "id": record["id"],
+                        "split": record["split"],
+                        "source": record["source"],
+                        "source_hash": source_hash,
+                        "label_provider": "ollama",
+                        "label_model": model,
+                        "prompt_version": prompt_version,
+                    }
+                    try:
+                        target = clean_target(task.result())
+                        item.update(target=target, issues=validate_target(record["source"], target))
+                    except httpx.HTTPError as error:
+                        pending.appendleft((source_hash, record))
+                        print(
+                            f"Warning: {endpoint} failed for {record['id']} ({error}). "
+                            "Requeued the record and paused this endpoint for the run.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    except ValueError as error:
+                        item.update(target="", issues=["labeling_error"], error=str(error))
+                        print(f"ERROR for {record['id']}: {error}", file=sys.stderr, flush=True)
+
+                    idle.append(endpoint)
+                    output.write(json.dumps(item, ensure_ascii=False) + "\n")
+                    output.flush()
+                    processed += 1
+                    print(
+                        _performance_message(
+                            processed,
+                            total_pending,
+                            time.monotonic() - started_at,
+                            existing=existing,
+                        ),
+                        flush=True,
+                    )
+        finally:
+            for task in in_flight:
+                task.cancel()
+            await asyncio.gather(*in_flight, return_exceptions=True)
+
+    elapsed = time.monotonic() - started_at
+    print(
+        f"Labeling finished: {processed} records in {elapsed:.0f}s; "
+        f"{processed / elapsed if elapsed else 0.0:.2f} records/s",
+        flush=True,
+    )
 
 
 def label_records(
     input_path: str | Path,
     output_path: str | Path,
     *,
-    provider: str,
     model: str,
-    prompt_version: str = "v1",
-    endpoint: str = "http://localhost:11434",
+    endpoints: list[str] | tuple[str, ...] = (DEFAULT_ENDPOINT,),
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
     temperature: float = 0.2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
-    timeout: float | None = None,
+    timeout: float = 300,
     split_filter: str | None = None,
 ) -> None:
-    if provider == "ollama":
-        generate_target = partial(
-            _ollama_target,
-            endpoint=endpoint,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=300 if timeout is None else timeout,
-        )
-    elif provider == "cloudflare":
-        generate_target = partial(
-            _cloudflare_target,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=120 if timeout is None else timeout,
-        )
-    else:
-        raise ValueError(f"Unsupported labeling provider: {provider}")
+    if prompt_version not in SYSTEM_PROMPTS:
+        choices = ", ".join(SYSTEM_PROMPTS)
+        raise ValueError(f"Unknown prompt version {prompt_version!r}. Choose one of {choices}.")
+
+    endpoint_urls = []
+    for endpoint in endpoints:
+        url = httpx.URL(endpoint)
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ValueError(f"Expected an HTTP or HTTPS Ollama endpoint: {endpoint!r}")
+        if url.query or url.fragment or url.userinfo:
+            raise ValueError(
+                "Ollama endpoints must be base URLs without credentials, queries, or fragments"
+            )
+        normalized = str(url).rstrip("/")
+        if normalized not in endpoint_urls:
+            endpoint_urls.append(normalized)
+    if not endpoint_urls:
+        raise ValueError("Provide at least one Ollama endpoint")
+
+    source = Path(input_path)
     output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    completed: set[str] = set()
-    valid_existing_lines: list[str] = []
-    if output.exists():
-        for line_number, line in enumerate(
-            output.read_text(encoding="utf-8").splitlines(), start=1
-        ):
+    if source.resolve() == output.resolve():
+        raise ValueError("Input and output must use different files")
+
+    records = {}
+    with source.open(encoding="utf-8") as file:
+        for line in file:
             if not line.strip():
                 continue
-            try:
-                item = json.loads(line)
-                completed.add(item["source_hash"])
-                valid_existing_lines.append(line)
-            except (json.JSONDecodeError, KeyError) as error:
-                print(
-                    f"Warning: ignoring malformed labeled-output line {line_number}: "
-                    f"{type(error).__name__}: {error}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            record = json.loads(line)
+            if split_filter is None or record.get("split") == split_filter:
+                source_hash = hashlib.sha256(record["source"].encode()).hexdigest()
+                records.setdefault(source_hash, record)
 
-    records = [
-        json.loads(line)
-        for line in Path(input_path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    if split_filter is not None:
-        records = [record for record in records if record.get("split") == split_filter]
-    pending = [
-        record
-        for record in records
-        if hashlib.sha256(record["source"].encode()).hexdigest() not in completed
-    ]
+    completed = _completed_hashes(output)
+    pending = deque(
+        (source_hash, record) for source_hash, record in records.items() if source_hash not in completed
+    )
     existing = len(records) - len(pending)
     print(_status_message(len(pending), len(records)), flush=True)
-    started_at = time.monotonic()
-    processed = 0
 
-    with output.open("w", encoding="utf-8") as target_file:
-        for line in valid_existing_lines:
-            target_file.write(line + "\n")
-        for record in records:
-            source_hash = hashlib.sha256(record["source"].encode()).hexdigest()
-            if source_hash in completed:
-                continue
-            progress_index = existing + processed + 1
-            print(
-                f"[{progress_index}/{len(records)}] Labeling {record['id']}...",
-                flush=True,
-            )
-            try:
-                target = generate_target(record["source"])
-                target = clean_target(target)
-                issues = validate_target(record["source"], target)
-            except Exception as error:
-                print(
-                    f"[{progress_index}/{len(records)}] ERROR for {record['id']}: "
-                    f"{type(error).__name__}: {error}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                item = {
-                    "id": record["id"],
-                    "split": record["split"],
-                    "source": record["source"],
-                    "target": "",
-                    "source_hash": source_hash,
-                    "label_provider": provider,
-                    "label_model": model,
-                    "prompt_version": prompt_version,
-                    "issues": ["labeling_error"],
-                    "error": f"{type(error).__name__}: {error}",
-                }
-                target_file.write(json.dumps(item, ensure_ascii=False) + "\n")
-                target_file.flush()
-                processed += 1
-                print(
-                    _performance_message(
-                        processed,
-                        len(pending),
-                        time.monotonic() - started_at,
-                        existing=existing,
-                        total=len(records),
-                    ),
-                    flush=True,
-                )
-                continue
-            item = {
-                "id": record["id"],
-                "split": record["split"],
-                "source": record["source"],
-                "target": target,
-                "source_hash": source_hash,
-                "label_provider": provider,
-                "label_model": model,
-                "prompt_version": prompt_version,
-                "issues": issues,
-            }
-            target_file.write(json.dumps(item, ensure_ascii=False) + "\n")
-            target_file.flush()
-            completed.add(source_hash)
-            processed += 1
-            print(f"[{progress_index}/{len(records)}] Complete", flush=True)
-            print(
-                _performance_message(
-                    processed,
-                    len(pending),
-                    time.monotonic() - started_at,
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("a", encoding="utf-8") as file:
+        if pending:
+            print(f"Ollama endpoints: {', '.join(endpoint_urls)}", flush=True)
+            asyncio.run(
+                _write_pending_labels(
+                    pending,
+                    file,
+                    endpoints=endpoint_urls,
+                    model=model,
+                    prompt_version=prompt_version,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
                     existing=existing,
-                    total=len(records),
-                ),
-                flush=True,
+                )
             )
-    elapsed = time.monotonic() - started_at
-    print(
-        f"Labeling finished: {processed} requests in {elapsed:.0f}s; "
-        f"{processed / elapsed if elapsed > 0 else 0.0:.2f} queries/s",
-        flush=True,
-    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate simplified source/target pairs.")
+    parser = argparse.ArgumentParser(description="Generate simplified source/target pairs with Ollama.")
     parser.add_argument(
         "--input",
         default="data/interim/pilot.jsonl",
@@ -305,22 +343,19 @@ def main() -> None:
         "--test", dest="split", action="store_const", const="test",
         help="Label only test records",
     )
-    provider = parser.add_mutually_exclusive_group()
-    provider.add_argument(
-        "--provider", choices=("cloudflare", "ollama"), default="ollama",
-        help="Labeling provider (default: %(default)s)",
-    )
-    provider.add_argument(
-        "--ollama", dest="provider", action="store_const", const="ollama", help="Use Ollama"
+    parser.add_argument(
+        "--endpoints", "--endpoint",
+        nargs="+", action="extend", metavar="URL",
+        help=f"Ollama base URLs (default: {DEFAULT_ENDPOINT})",
     )
     parser.add_argument(
-        "--endpoint", default="http://localhost:11434", help="Ollama URL (default: %(default)s)"
+        "--model", default="llama3.1:8b", help="Ollama model name (default: %(default)s)"
     )
     parser.add_argument(
-        "--model", help="Model name (defaults to llama3.1:8b for Ollama, required for Cloudflare)"
-    )
-    parser.add_argument(
-        "--prompt-version", default="v1", help="Prompt version recorded in pairs (default: %(default)s)"
+        "--prompt", "--prompt-version", dest="prompt_version",
+        choices=SYSTEM_PROMPTS,
+        default=DEFAULT_PROMPT_VERSION,
+        help="Rewrite prompt to send to Ollama (default: %(default)s)",
     )
     parser.add_argument(
         "--temperature", type=float, default=0.2, help="Sampling temperature (default: %(default)s)"
@@ -332,7 +367,7 @@ def main() -> None:
         help="Maximum target tokens (default: %(default)s)",
     )
     parser.add_argument(
-        "--timeout", type=float, help="Request timeout in seconds (Ollama: 300, Cloudflare: 120)"
+        "--timeout", type=float, default=300, help="Request timeout in seconds (default: %(default)s)"
     )
     args = parser.parse_args()
 
@@ -340,36 +375,24 @@ def main() -> None:
         parser.error("--temperature must be a non-negative finite value")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite value")
-    if args.provider == "cloudflare":
-        if not args.model:
-            parser.error("--model is required when using Cloudflare")
-        from dotenv import load_dotenv
-
-        load_dotenv(".env", interpolate=False)
-        if not (
-            os.environ.get("CLOUDFLARE_ACCOUNT_ID")
-            and os.environ.get("CLOUDFLARE_API_TOKEN")
-        ):
-            parser.exit(
-                1,
-                "Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN "
-                "in .env or the environment.\n",
-            )
-    print(f"Labeling provider: {args.provider}", flush=True)
-    label_records(
-        args.input,
-        args.output,
-        provider=args.provider,
-        model=args.model or "llama3.1:8b",
-        prompt_version=args.prompt_version,
-        endpoint=args.endpoint,
-        temperature=args.temperature,
-        max_tokens=args.max_tokens,
-        timeout=args.timeout,
-        split_filter=args.split,
-    )
+    try:
+        label_records(
+            args.input,
+            args.output,
+            model=args.model,
+            endpoints=args.endpoints or (DEFAULT_ENDPOINT,),
+            prompt_version=args.prompt_version,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            timeout=args.timeout,
+            split_filter=args.split,
+        )
+    except KeyboardInterrupt:
+        parser.exit(130, "Labeling interrupted. Rerun to resume from the saved labels.\n")
+    except (ValueError, OSError, httpx.InvalidURL, RuntimeError) as error:
+        parser.exit(1, f"error: {error}\n")
 
 
 if __name__ == "__main__":

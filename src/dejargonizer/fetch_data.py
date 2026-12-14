@@ -9,9 +9,65 @@ import json
 import random
 import re
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from . import DEFAULT_MAX_TOKENS
+
+
+def _parquet_shards(dataset: str, split: str, revision: str | None) -> list[str]:
+    from datasets import load_dataset_builder
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import RevisionNotFoundError
+
+    builder = load_dataset_builder(dataset, revision=revision)
+    files = (builder.config.data_files or {}).get(split, [])
+    if not files:
+        raise ValueError(f"Dataset {dataset!r} has no files for split {split!r}")
+    if all(path.endswith(".parquet") for path in files):
+        return list(files)
+
+    if revision not in (None, "main"):
+        raise ValueError("Backward scans of non-Parquet revisions require --revision main")
+    api = HfApi()
+    try:
+        export_revision = api.dataset_info(dataset, revision="refs/convert/parquet").sha
+    except RevisionNotFoundError as error:
+        raise ValueError(f"No Parquet export is available for {dataset!r}") from error
+    export_split = f"{builder.config.name}/{split}/"
+    paths = sorted(
+        path
+        for path in api.list_repo_files(dataset, repo_type="dataset", revision=export_revision)
+        if path.startswith(export_split) and path.endswith(".parquet")
+    )
+    if not paths:
+        raise ValueError(f"No complete Parquet export is available for {dataset!r} split {split!r}")
+    return [f"hf://datasets/{dataset}@{export_revision}/{path}" for path in paths]
+
+
+def _backward_rows(
+    shards: Sequence[str], offset: int, limit: int
+) -> Iterator[dict[str, Any]]:
+    """Skip rows from the tail using Parquet metadata and read only intersecting groups."""
+    from pyarrow.parquet import ParquetFile
+
+    for shard in reversed(shards):
+        with ParquetFile(shard) as parquet:
+            if offset >= parquet.metadata.num_rows:
+                offset -= parquet.metadata.num_rows
+                continue
+            for group in reversed(range(parquet.num_row_groups)):
+                row_count = parquet.metadata.row_group(group).num_rows
+                if offset >= row_count:
+                    offset -= row_count
+                    continue
+                end = row_count - offset
+                count = min(limit, end)
+                rows = parquet.read_row_group(group).slice(end - count, count).to_pylist()
+                yield from reversed(rows)
+                limit -= count
+                if not limit:
+                    return
+                offset = 0
 
 
 def _text(record: dict[str, Any]) -> str:
@@ -89,7 +145,7 @@ def _select_quota_chunk(
     }
 
 
-def stream_pilot(
+def stream_sample(
     *,
     dataset: str,
     split: str,
@@ -102,12 +158,15 @@ def stream_pilot(
     seed: int,
     shuffle_buffer: int,
     offset: int = 0,
+    direction: str | None = None,
     max_sentences: int = 8,
     quota_percentages: Sequence[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Return a bounded sample from a bounded scan of a streamed dataset."""
     if offset < 0:
         raise ValueError("--offset must be non-negative")
+    if direction not in (None, "forward", "back"):
+        raise ValueError("--direction must be forward or back")
     if sample_size < 1 or max_scan_records < sample_size:
         raise ValueError("--sample-size must be positive and no greater than --max-scan-records")
     if max_source_tokens < 1 or not 0 <= min_words <= max_words:
@@ -122,11 +181,15 @@ def stream_pilot(
         else []
     )
 
-    from datasets import load_dataset
+    if direction == "back":
+        window = _backward_rows(_parquet_shards(dataset, split, revision), offset, max_scan_records)
+    else:
+        from datasets import load_dataset
 
-    stream = load_dataset(dataset, split=split, revision=revision, streaming=True)
-    if hasattr(stream, "shuffle"):
-        stream = stream.shuffle(seed=seed, buffer_size=shuffle_buffer)
+        stream = load_dataset(dataset, split=split, revision=revision, streaming=True)
+        if direction is None and hasattr(stream, "shuffle"):
+            stream = stream.shuffle(seed=seed, buffer_size=shuffle_buffer)
+        window = itertools.islice(stream, offset, offset + max_scan_records)
 
     selected: list[dict[str, Any]] = []
     eligible_count = 0
@@ -138,7 +201,6 @@ def stream_pilot(
         f"scan limit={max_scan}",
         flush=True,
     )
-    window = itertools.islice(stream, offset, offset + max_scan)
     for scanned, record in enumerate(window, start=1):
         try:
             text = _text(record)
@@ -187,7 +249,7 @@ def stream_pilot(
         if len(selected) >= sample_size:
             break
     if not selected:
-        raise RuntimeError("No eligible records found within max_scan_records")
+        raise ValueError(f"No eligible records found after offset {offset} within the scan limit")
     print(
         f"Stream complete: scanned {scanned} records; "
         f"selected {len(selected)} records",
@@ -196,50 +258,25 @@ def stream_pilot(
     return selected
 
 
-def split_records(records: list[dict[str, Any]], seed: int) -> list[dict[str, Any]]:
+def split_records(
+    records: list[dict[str, Any]], seed: int, *, preserve_order: bool = False
+) -> list[dict[str, Any]]:
     """Assign deterministic splits without duplicating source records."""
-    records = list(records)
-    random.Random(seed).shuffle(records)
-    n = len(records)
-    for index, record in enumerate(records):
+    shuffled = list(records)
+    random.Random(seed).shuffle(shuffled)
+    n = len(shuffled)
+    for index, record in enumerate(shuffled):
         fraction = index / n
         record["split"] = "train" if fraction < 0.8 else "validation" if fraction < 0.9 else "test"
-    return records
+    return list(records) if preserve_order else shuffled
 
 
-def write_pilot(
-    records: Iterable[dict[str, Any]],
-    output_dir: str | Path,
-    *,
-    dataset: str,
-    revision: str | None,
-    max_scan_records: int,
-    offset: int,
-    seed: int,
-) -> Path:
-    records = list(records)
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-    path = output / "interim" / "pilot.jsonl"
+def write_sample(records: Iterable[dict[str, Any]], output_path: str | Path) -> Path:
+    path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as file:
         for record in records:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
-    record_count = len(records)
-    manifest = output / "interim" / "manifest.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "dataset": dataset,
-                "revision": revision,
-                "sample_size": record_count,
-                "max_scan_records": max_scan_records,
-                "offset": offset,
-                "seed": seed,
-            },
-            indent=2,
-        )
-    )
     return path
 
 
@@ -248,11 +285,22 @@ def main() -> None:
         description="Stream and sample arXiv abstracts.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument("output", type=Path, help="Path to the output JSONL file")
     parser.add_argument("--dataset", default="common-pile/arxiv_abstracts", help="Dataset name")
     parser.add_argument("--split", default="train", help="Upstream dataset split to stream")
     parser.add_argument("--revision", default="main", help="Upstream dataset revision")
-    parser.add_argument("--output-dir", default="data", help="Directory for interim output")
-    parser.add_argument("--offset", type=int, default=200_000, help="Stream records to skip")
+    parser.add_argument(
+        "--direction",
+        choices=("forward", "back"),
+        default=argparse.SUPPRESS,
+        help="Scan from the beginning or end in dataset order. Omit to use shuffled sampling.",
+    )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Skip this many records from the starting end (0 with --direction, 200000 otherwise).",
+    )
     parser.add_argument("--sample-size", type=int, default=20_000, help="Maximum records to keep")
     parser.add_argument(
         "--max-scan-records", type=int, default=200_000, help="Maximum records to scan after offset"
@@ -287,8 +335,12 @@ def main() -> None:
         help="Percentages for lengths 1 through 8 and full abstracts, in that order",
     )
     args = parser.parse_args()
+    if args.output.is_dir():
+        parser.error("output must be a file path")
+    direction = getattr(args, "direction", None)
+    offset = getattr(args, "offset", 0 if direction else 200_000)
     try:
-        sample = stream_pilot(
+        sample = stream_sample(
             dataset=args.dataset,
             split=args.split,
             revision=args.revision,
@@ -299,23 +351,16 @@ def main() -> None:
             max_words=args.max_words,
             seed=args.seed,
             shuffle_buffer=args.shuffle_buffer,
-            offset=args.offset,
+            offset=offset,
+            direction=direction,
             max_sentences=args.max_sentences,
             quota_percentages=args.quota_percentages if args.chunks else None,
         )
     except ValueError as error:
         parser.error(str(error))
-    records = split_records(sample, args.seed)
-    path = write_pilot(
-        records,
-        args.output_dir,
-        dataset=args.dataset,
-        revision=args.revision,
-        max_scan_records=args.max_scan_records,
-        offset=args.offset,
-        seed=args.seed,
-    )
-    print(f"Wrote {len(records)} bounded pilot records to {path}")
+    records = split_records(sample, args.seed, preserve_order=direction is not None)
+    path = write_sample(records, args.output)
+    print(f"Wrote {len(records)} records to {path}")
 
 
 if __name__ == "__main__":

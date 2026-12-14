@@ -1,7 +1,11 @@
+import asyncio
 import json
+from collections import Counter
 
-from dejargonizer.labeling import label_records
-from dejargonizer.labeling import _ollama_target, _performance_message
+import httpx
+import pytest
+
+from dejargonizer.labeling import SYSTEM_PROMPTS, _performance_message, label_records, main
 
 
 def test_split_filter_only_labels_requested_records(tmp_path, monkeypatch):
@@ -20,38 +24,60 @@ def test_split_filter_only_labels_requested_records(tmp_path, monkeypatch):
         )
         + "\n"
     )
-    monkeypatch.setattr(
-        "dejargonizer.labeling._cloudflare_target",
-        lambda source, **kwargs: f"Simple {source}",
-    )
+    async def simplify(source, **kwargs):
+        return f"Simple {source}"
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
     label_records(
         source,
         output,
-        provider="cloudflare",
         model="test",
         split_filter="validation",
     )
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     assert [row["split"] for row in rows] == ["validation"]
+    assert rows[0]["prompt_version"] == "v2"
 
 
-def test_ollama_target_parses_chat_response(monkeypatch):
-    class Response:
-        def raise_for_status(self):
-            pass
+@pytest.mark.parametrize(
+    ("prompt_args", "expected_version"),
+    [([], "v2"), (["--prompt", "v1"], "v1"), (["--prompt-version", "v1"], "v1")],
+)
+def test_prompt_selection_controls_ollama_request_and_label(
+    tmp_path, monkeypatch, prompt_args, expected_version
+):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text(json.dumps({
+        "id": "test", "split": "train", "source": "A technical sentence."
+    }) + "\n")
 
-        def json(self):
-            return {"message": {"content": "A simple explanation."}}
+    def respond(request):
+        assert request.url == "http://ollama.test/api/chat"
+        payload = json.loads(request.content)
+        assert payload["options"]["num_predict"] == 512
+        assert payload["messages"][0] == {
+            "role": "system", "content": SYSTEM_PROMPTS[expected_version]
+        }
+        return httpx.Response(200, json={"message": {"content": "A simple explanation."}})
 
-    monkeypatch.setattr("httpx.post", lambda *args, **kwargs: Response())
-    assert _ollama_target(
-        "A technical sentence.",
-        endpoint="http://ollama.test",
-        model="test-model",
-        temperature=0.2,
-        max_tokens=300,
-        timeout=300,
-    ) == "A simple explanation."
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: async_client(
+            transport=httpx.MockTransport(respond), **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.argv", [
+            "generate-pairs", "--input", str(source), "--output", str(output),
+            "--endpoint", "http://ollama.test", *prompt_args,
+        ],
+    )
+    main()
+
+    row = json.loads(output.read_text())
+    assert row["target"] == "A simple explanation."
+    assert row["prompt_version"] == expected_version
 
 
 def test_performance_message_reports_rate_and_eta():
@@ -85,16 +111,100 @@ def test_labeling_ignores_malformed_existing_output(tmp_path, monkeypatch):
         )
         + "\n"
     )
-    output.write_text("\nnot valid json\n")
-    monkeypatch.setattr(
-        "dejargonizer.labeling._cloudflare_target",
-        lambda source, **kwargs: f"Simple {source}",
-    )
+    output.write_bytes(b'\nnot valid json\n{"target":"\xc3')
+    async def simplify(source, **kwargs):
+        return f"Simple {source}"
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
     label_records(
         source,
         output,
-        provider="cloudflare",
         model="test",
     )
     rows = [json.loads(line) for line in output.read_text().splitlines() if line.strip()]
     assert rows[-1]["target"] == "Simple Source text for validation."
+
+
+def test_multiple_endpoints_take_work_as_they_finish(tmp_path, monkeypatch):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text("".join(
+        json.dumps({"id": str(index), "split": "train", "source": text}) + "\n"
+        for index, text in enumerate(("slow record", "fast record", "third record", "fast record"))
+    ))
+    slow_endpoint = "http://localhost:11434"
+    fast_endpoint = "http://localhost:11435"
+    fast_received_more_work = asyncio.Event()
+    requests = Counter()
+
+    async def simplify(source, *, endpoint, **kwargs):
+        requests[endpoint] += 1
+        if endpoint == slow_endpoint:
+            await asyncio.wait_for(fast_received_more_work.wait(), timeout=5)
+            assert requests[endpoint] == 1
+        elif requests[endpoint] == 2:
+            fast_received_more_work.set()
+        return f"Plain version of {source}."
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    endpoints = [slow_endpoint, fast_endpoint]
+    label_records(source, output, model="test", endpoints=endpoints)
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert {row["id"] for row in rows} == {"0", "1", "2"}
+    assert len(rows) == 3
+    assert requests == {slow_endpoint: 1, fast_endpoint: 2}
+
+    label_records(source, output, model="test", endpoints=endpoints)
+    assert len(output.read_text().splitlines()) == 3
+    assert requests == {slow_endpoint: 1, fast_endpoint: 2}
+
+
+def test_failed_endpoint_hands_off_to_a_healthy_one(tmp_path, monkeypatch):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text("".join(
+        json.dumps({"id": str(index), "split": "test", "source": text}) + "\n"
+        for index, text in enumerate(("First abstract.", "Second abstract."))
+    ))
+    bad_endpoint = "http://localhost:11434"
+    good_endpoint = "http://localhost:11435"
+    requests = Counter()
+
+    async def simplify(source, *, endpoint, **kwargs):
+        requests[endpoint] += 1
+        if endpoint == bad_endpoint:
+            raise httpx.ConnectError("connection refused")
+        return f"This is a plain version of {source}"
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    label_records(source, output, model="test", endpoints=[bad_endpoint, good_endpoint])
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert {row["id"] for row in rows} == {"0", "1"}
+    assert all(row["issues"] == [] for row in rows)
+    assert requests == {bad_endpoint: 1, good_endpoint: 2}
+
+
+def test_saved_labels_survive_an_endpoint_outage(tmp_path, monkeypatch):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text("".join(
+        json.dumps({"id": str(index), "split": "train", "source": text}) + "\n"
+        for index, text in enumerate(("First abstract.", "Second abstract."))
+    ))
+    calls = Counter()
+
+    async def simplify(source, **kwargs):
+        calls[source] += 1
+        if source == "Second abstract." and calls[source] == 1:
+            raise httpx.ReadTimeout("endpoint stalled")
+        return f"Plain version of {source}"
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    with pytest.raises(RuntimeError, match=r"outstanding records \(1\)"):
+        label_records(source, output, model="test")
+    assert json.loads(output.read_text())["id"] == "0"
+
+    label_records(source, output, model="test")
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [row["id"] for row in rows] == ["0", "1"]
+    assert calls == {"First abstract.": 1, "Second abstract.": 2}

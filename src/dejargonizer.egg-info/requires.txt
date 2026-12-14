@@ -1,4 +1,6 @@
 datasets<5,>=4
+huggingface-hub>=0.24
+pyarrow>=21
 transformers<5,>=4.40
 accelerate<2,>=0.26
 sentencepiece<1,>=0.2
@@ -9,7 +11,6 @@ evaluate<1,>=0.4
 sacrebleu<3,>=2.4
 rouge-score<1,>=0.1
 textstat<1,>=0.7
-python-dotenv<2,>=1
 
 [dev]
 pytest<9,>=8

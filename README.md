@@ -1,7 +1,7 @@
 # Dejargonizer
 
 Dejargonizer rewrites technical English in simpler English. The project uses a streamed sample
-of arXiv abstracts, generates simplified targets with Ollama or Cloudflare Workers AI, fine-tunes
+of arXiv abstracts, generates simplified targets with Ollama, fine-tunes
 Google's `t5-small`, and evaluates the resulting model.
 
 ## Setup
@@ -26,36 +26,46 @@ Every command accepts `--help`. Use `python -m pytest` to run the unit tests.
 
 ### `fetch-data`
 
-Streams and samples a bounded set of arXiv abstracts.
+Streams and samples a bounded set of arXiv abstracts. Pass the JSONL output path as the
+first positional argument.
 
 ```bash
-fetch-data
+fetch-data data/interim/abstracts.jsonl
 ```
+
+You can also run `python fetch-data.py data/interim/abstracts.jsonl` from the repository root.
 
 The default run skips 200,000 records in the deterministic shuffled stream, scans up to
-200,000 more, and keeps up to 20,000. It writes these files under `--output-dir` (`data` by default).
-
-```text
-data/interim/pilot.jsonl
-data/interim/manifest.json
-```
+200,000 more, and keeps up to 20,000.
 
 Use `--dataset`, `--split`, and `--revision` to select the upstream dataset.
 `--min-words`, `--max-words`, and the word-based `--max-source-tokens` limit abstract length.
 `--max-source-tokens` defaults to 512.
 The command assigns the sampled records to local train, validation, and test splits.
 
+Pass `--direction forward` to scan from the first record or `--direction back` to scan from
+the last. With either direction, `--offset` defaults to zero and skips records from that
+starting end before filtering. The output keeps the scan order.
+
+```bash
+fetch-data data/interim/abstracts-back.jsonl --direction back --offset 1000 --sample-size 100
+```
+
+Backward scans use Parquet row groups from the requested revision when it stores Parquet files.
+For other formats, including the default arXiv dataset, they use Hugging Face's complete Parquet
+export of `main`.
+
 By default, the sampler uses approximately equal quotas for slices of one through eight
 sentences and for full abstracts. `--no-chunks` keeps full abstracts. To tune chunking, pass
 `--max-sentences` or use `--quota-percentages` with nine percentages that sum to 100, one for
 each sentence count from one through eight and one for full abstracts.
 
-Use a different output directory and a non-overlapping scan window for each sample. Keep
-the dataset revision, seed, and shuffle buffer the same.
+Use a different output file and a non-overlapping scan window for each sample. For shuffled
+sampling, keep the dataset revision, seed, and shuffle buffer the same.
 
 ```bash
-fetch-data --offset 0 --sample-size 1000 --max-scan-records 10000 --output-dir data/pilot-a
-fetch-data --offset 10000 --sample-size 1000 --max-scan-records 10000 --output-dir data/pilot-b
+fetch-data data/interim/sample-a.jsonl --offset 0 --sample-size 1000 --max-scan-records 10000
+fetch-data data/interim/sample-b.jsonl --offset 10000 --sample-size 1000 --max-scan-records 10000
 ```
 
 ### `generate-pairs`
@@ -66,39 +76,39 @@ source hash and skipped.
 By default, the command uses Ollama at `http://localhost:11434` with `llama3.1:8b`.
 
 ```bash
-generate-pairs
+generate-pairs --input data/interim/abstracts.jsonl
 ```
 
 Use `--split train`, `--validation`, or `--test` to label one split.
 
 ```bash
-generate-pairs --validation
-generate-pairs --test
+generate-pairs --input data/interim/abstracts.jsonl --validation
+generate-pairs --input data/interim/abstracts.jsonl --test
 ```
 
-Select a different Ollama endpoint or model with CLI options.
+Pass one or more Ollama base URLs with `--endpoints`. Each endpoint must have the selected
+model available. The labeler keeps one request in flight per endpoint and assigns the next
+record to whichever endpoint is free.
 
 ```bash
-generate-pairs --endpoint http://localhost:11434 --model llama3.1:8b --timeout 300
+generate-pairs --input data/interim/abstracts.jsonl --output data/labeled/abstracts.jsonl \
+  --model qwen3:4b-instruct --endpoints http://localhost:11434 http://localhost:11435
 ```
 
-For Cloudflare, pass `--provider cloudflare --model MODEL_NAME`. Set
-`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in your environment or in an ignored `.env`
-file at the repository root. Environment variables take precedence over values in the file.
+The command writes labels to one JSONL file in completion order. If an endpoint returns an
+HTTP error or times out, the labeler pauses it for that run and queues its record for a healthy
+endpoint. If all endpoints fail, the saved labels are available to resume from the same file.
 
 `--temperature` and `--max-tokens` control generation. The token limit defaults to 512.
-Use `--prompt-version` to set the prompt version recorded with each pair.
+The default rewrite prompt is `v2`. Pass `--prompt v1` to use the original prompt or
+`--prompt v2` to choose the revised prompt explicitly. Each new pair records the selected
+version. Use separate output files when comparing prompts on the same sources.
 
-Generated labels are appended to:
+The default label output is `data/labeled/pilot.jsonl`.
 
-```text
-data/labeled/pilot.jsonl
-```
-
-Every record stores the source, target, split, provider, model, prompt version, source hash, and
-validation issues. A failed request is recorded with `issues: ["labeling_error"]`; rerunning the
-script currently treats that recorded hash as already handled, so remove the failed record or
-create a cleaned output before retrying it.
+Each pair includes the source, target, split, provider, model, prompt version, source hash, and
+validation issues. If Ollama responds without a usable label, the row is recorded with
+`issues: ["labeling_error"]`. Remove that row before retrying it.
 
 ### `check-similarity`
 
@@ -182,7 +192,7 @@ evaluate
 
 It runs SARI and several quality checks on accepted test pairs in `data/combined/pilot.jsonl`.
 Pass `--input` to select another pair file. Generate any missing test pairs with
-`generate-pairs --test`. The JSON output includes:
+`generate-pairs --input data/interim/abstracts.jsonl --test`. The JSON output includes:
 
 - SARI for edit quality against the generated reference simplifications.
 - Source, prediction, and reference Flesch readability scores.
@@ -221,23 +231,15 @@ prompt
 Run the same command again:
 
 ```bash
-generate-pairs
+generate-pairs --input data/interim/abstracts.jsonl
 ```
 
 It skips source hashes already present and continues with pending records. To resume only a
 specific split:
 
 ```bash
-generate-pairs --validation
-generate-pairs --test
-```
-
-With Ollama:
-
-```bash
-generate-pairs --ollama
-generate-pairs --validation --ollama
-generate-pairs --test --ollama
+generate-pairs --input data/interim/abstracts.jsonl --validation
+generate-pairs --input data/interim/abstracts.jsonl --test
 ```
 
 ### Relabel existing source records
@@ -248,7 +250,7 @@ only the labeled outputs:
 ```bash
 rm -f data/labeled/pilot.jsonl
 rm -f data/labeled/similarity.json
-generate-pairs
+generate-pairs --input data/interim/abstracts.jsonl
 ```
 
 ### Create a completely new source dataset
@@ -256,8 +258,7 @@ generate-pairs
 To apply new dataset, filtering, quota, or sampling options:
 
 ```bash
-rm -f data/interim/pilot.jsonl
-rm -f data/interim/manifest.json
+rm -f data/interim/abstracts.jsonl
 rm -f data/labeled/pilot.jsonl
 rm -f data/labeled/similarity.json
 rm -rf artifacts/t5-small-pilot
@@ -266,10 +267,10 @@ rm -rf artifacts/t5-small-pilot
 Then recreate the source records and labels:
 
 ```bash
-fetch-data
-generate-pairs
-generate-pairs --validation
-generate-pairs --test
+fetch-data data/interim/abstracts.jsonl
+generate-pairs --input data/interim/abstracts.jsonl
+generate-pairs --input data/interim/abstracts.jsonl --validation
+generate-pairs --input data/interim/abstracts.jsonl --test
 ```
 
 Only remove `artifacts/t5-small-pilot` if you also want to discard the old trained model. The
@@ -279,12 +280,12 @@ Only remove `artifacts/t5-small-pilot` if you also want to discard the old train
 
 ```bash
 # 1. Stream and sample abstracts.
-fetch-data
+fetch-data data/interim/abstracts.jsonl
 
 # 2. Generate train pairs, then the held-out splits.
-generate-pairs --split train
-generate-pairs --validation
-generate-pairs --test
+generate-pairs --input data/interim/abstracts.jsonl --split train
+generate-pairs --input data/interim/abstracts.jsonl --validation
+generate-pairs --input data/interim/abstracts.jsonl --test
 
 # 3. Review semantic similarity of labels.
 check-similarity
@@ -300,12 +301,11 @@ simplify "Technical text to simplify"
 ## Important files
 
 ```text
-data/interim/pilot.jsonl           Streamed source records
+data/interim/abstracts.jsonl       Streamed source records from the example above
 data/labeled/pilot.jsonl           Source/target training pairs
 data/labeled/similarity.json       Label similarity report
 data/combined/pilot.jsonl          Combined pairs used by train and evaluate
 artifacts/t5-small-pilot/          Trained model and checkpoints
-.env                               Local Cloudflare credentials (ignored by Git)
 ```
 
 Never commit `.env`, API tokens, generated datasets, model artifacts, or `.venv`.

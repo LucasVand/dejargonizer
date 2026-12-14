@@ -9,6 +9,8 @@ description = "Technical English to plain English simplification with T5."
 requires-python = ">=3.10"
 dependencies = [
   "datasets>=4,<5",
+  "huggingface-hub>=0.24",
+  "pyarrow>=21",
   "transformers>=4.40,<5",
   "accelerate>=0.26,<2",
   "sentencepiece>=0.2,<1",
@@ -19,14 +21,13 @@ dependencies = [
   "sacrebleu>=2.4,<3",
   "rouge-score>=0.1,<1",
   "textstat>=0.7,<1",
-  "python-dotenv>=1,<2",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
 
 [project.scripts]
-fetch-data = "dejargonizer.data:main"
+fetch-data = "dejargonizer.fetch_data:main"
 generate-pairs = "dejargonizer.labeling:main"
 check-similarity = "dejargonizer.similarity:main"
 verify-pairs = "dejargonizer.verify_pairs:pilot_main"
@@ -37,7 +38,7 @@ evaluate = "dejargonizer.evaluate:pilot_main"
 simplify = "dejargonizer.inference:main"
 prompt = "dejargonizer.prompt:main"
 
-dejargonizer-data = "dejargonizer.data:main"
+dejargonizer-data = "dejargonizer.fetch_data:main"
 dejargonizer-label = "dejargonizer.labeling:main"
 dejargonizer-train = "dejargonizer.train:main"
 dejargonizer-evaluate = "dejargonizer.evaluate:main"

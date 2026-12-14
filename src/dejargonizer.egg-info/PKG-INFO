@@ -4,6 +4,8 @@ Version: 0.1.0
 Summary: Technical English to plain English simplification with T5.
 Requires-Python: >=3.10
 Requires-Dist: datasets<5,>=4
+Requires-Dist: huggingface-hub>=0.24
+Requires-Dist: pyarrow>=21
 Requires-Dist: transformers<5,>=4.40
 Requires-Dist: accelerate<2,>=0.26
 Requires-Dist: sentencepiece<1,>=0.2
@@ -14,6 +16,5 @@ Requires-Dist: evaluate<1,>=0.4
 Requires-Dist: sacrebleu<3,>=2.4
 Requires-Dist: rouge-score<1,>=0.1
 Requires-Dist: textstat<1,>=0.7
-Requires-Dist: python-dotenv<2,>=1
 Provides-Extra: dev
 Requires-Dist: pytest<9,>=8; extra == "dev"

@@ -2,8 +2,8 @@ README.md
 pyproject.toml
 src/dejargonizer/__init__.py
 src/dejargonizer/combine_pairs.py
-src/dejargonizer/data.py
 src/dejargonizer/evaluate.py
+src/dejargonizer/fetch_data.py
 src/dejargonizer/inference.py
 src/dejargonizer/labeling.py
 src/dejargonizer/prompt.py
