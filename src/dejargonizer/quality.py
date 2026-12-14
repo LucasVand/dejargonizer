@@ -5,11 +5,17 @@ from __future__ import annotations
 import re
 
 NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?%?\b")
+SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
 WRAPPER_PREFIXES = (
     re.compile(r"^\s*here(?:'s| is) a rewritten version of the text in simpler language\s*:?\s*", re.I),
     re.compile(r"^\s*here(?:'s| is) the simplified version\s*:?\s*", re.I),
     re.compile(r"^\s*simplified version\s*:?\s*", re.I),
 )
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split ordinary prose on sentence punctuation followed by a capital or digit."""
+    return [sentence.strip() for sentence in SENTENCE_BOUNDARY_RE.split(text) if sentence.strip()]
 
 
 def clean_target(target: str) -> str:

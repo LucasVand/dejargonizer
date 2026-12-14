@@ -11,6 +11,7 @@ evaluate<1,>=0.4
 sacrebleu<3,>=2.4
 rouge-score<1,>=0.1
 textstat<1,>=0.7
+wordfreq<4,>=3.1
 
 [dev]
 pytest<9,>=8

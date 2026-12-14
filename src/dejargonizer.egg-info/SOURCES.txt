@@ -3,6 +3,7 @@ pyproject.toml
 src/dejargonizer/__init__.py
 src/dejargonizer/combine_pairs.py
 src/dejargonizer/evaluate.py
+src/dejargonizer/evaluate_pairs.py
 src/dejargonizer/fetch_data.py
 src/dejargonizer/inference.py
 src/dejargonizer/labeling.py
@@ -19,6 +20,7 @@ src/dejargonizer.egg-info/requires.txt
 src/dejargonizer.egg-info/top_level.txt
 tests/test_data.py
 tests/test_evaluate.py
+tests/test_evaluate_pairs.py
 tests/test_inference.py
 tests/test_labeling.py
 tests/test_prompt.py

@@ -12,6 +12,7 @@ dejargonizer-similarity = dejargonizer.similarity:main
 dejargonizer-train = dejargonizer.train:main
 dejargonizer-verify-pairs = dejargonizer.verify_pairs:main
 evaluate = dejargonizer.evaluate:pilot_main
+evaluate-pairs = dejargonizer.evaluate_pairs:main
 fetch-data = dejargonizer.fetch_data:main
 generate-pairs = dejargonizer.labeling:main
 prompt = dejargonizer.prompt:main

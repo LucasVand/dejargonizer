@@ -21,6 +21,7 @@ dependencies = [
   "sacrebleu>=2.4,<3",
   "rouge-score>=0.1,<1",
   "textstat>=0.7,<1",
+  "wordfreq>=3.1,<4",
 ]
 
 [project.optional-dependencies]
@@ -35,6 +36,7 @@ combine-pairs = "dejargonizer.combine_pairs:main"
 train = "dejargonizer.train:pilot_main"
 check-training-device = "dejargonizer.train:check_device"
 evaluate = "dejargonizer.evaluate:pilot_main"
+evaluate-pairs = "dejargonizer.evaluate_pairs:main"
 simplify = "dejargonizer.inference:main"
 prompt = "dejargonizer.prompt:main"
 

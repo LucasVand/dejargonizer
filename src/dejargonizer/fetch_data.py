@@ -7,11 +7,11 @@ import hashlib
 import itertools
 import json
 import random
-import re
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import DEFAULT_MAX_TOKENS
+from .quality import split_sentences
 
 
 def _parquet_shards(dataset: str, split: str, revision: str | None) -> list[str]:
@@ -85,11 +85,6 @@ def _stable_id(record: dict[str, Any], text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def _sentences(text: str) -> list[str]:
-    """Split ordinary prose without downloading or requiring a full NLP model."""
-    return [part.strip() for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text) if part.strip()]
-
-
 def _quota_targets(sample_size: int, percentages: Sequence[float]) -> list[int]:
     if len(percentages) != 9 or not all(0 <= value <= 100 for value in percentages):
         raise ValueError("quota percentages must contain 9 values between 0 and 100")
@@ -109,7 +104,7 @@ def _select_quota_chunk(
     max_sentences: int,
     remaining: list[int],
 ) -> dict[str, Any] | None:
-    sentences = _sentences(record["source"])
+    sentences = split_sentences(record["source"])
     eligible_lengths = [length for length in range(1, max_sentences + 1) if len(sentences) >= length]
     eligible_categories = [length - 1 for length in eligible_lengths] + [8]
     category = max(eligible_categories, key=lambda item: remaining[item])

@@ -1,0 +1,122 @@
+import json
+
+import pytest
+import torch
+
+from dejargonizer.evaluate_pairs import Pair, _pair_metrics, evaluate_pair_files
+from dejargonizer.similarity import DEFAULT_SIMILARITY_MODEL
+
+
+def test_pair_metrics_capture_easier_words_sentence_splits_and_preserved_numbers():
+    pair = Pair(
+        line_number=1,
+        record_id="sample",
+        source="We utilize a spectrometer at -2.5 °C, and subsequently record 25% more light.",
+        target="We use a tool that measures light at −2.50 °C. Then we record 25 % more light.",
+        issues=(),
+    )
+
+    metrics = _pair_metrics(pair, length_tolerance=0.5)
+
+    assert metrics["easier_replacement_rate"] > 0
+    assert metrics["rare_word_rate_drop"] > 0
+    assert metrics["more_sentences"]
+    assert metrics["target_words_per_sentence"] < metrics["source_words_per_sentence"]
+    assert metrics["within_length_tolerance"]
+    assert metrics["numbers_match"]
+    assert metrics["missing_numbers"] == metrics["added_numbers"] == 0
+
+
+def test_pair_metrics_distinguish_dropped_words_from_easier_replacements():
+    pair = Pair(
+        line_number=1,
+        record_id=None,
+        source="A cryogenic spectrometer measured 25% more light.",
+        target="A spectrometer measured more light.",
+        issues=(),
+    )
+
+    metrics = _pair_metrics(pair, length_tolerance=0.15)
+
+    assert metrics["easier_replacement_rate"] == 0
+    assert metrics["rare_word_deletion_rate"] > 0
+    assert not metrics["within_length_tolerance"]
+    assert not metrics["numbers_match"]
+    assert metrics["missing_numbers"] == 1
+
+
+def test_pair_evaluation_scores_the_same_sources_across_models(tmp_path):
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    common = "The study collected 400 samples."
+    failed = "The second study recorded three measurements."
+
+    def write_pairs(path, model, pairs):
+        path.write_text("".join(
+            json.dumps({
+                "id": str(index), "split": "test", "source": source, "target": target,
+                "label_model": model, "prompt_version": "v2",
+                "issues": ["labeling_error"] if not target else [],
+            }) + "\n"
+            for index, (source, target) in enumerate(pairs)
+        ))
+
+    write_pairs(first, "first", [
+        (common, "Researchers collected 400 samples."),
+        (failed, "The second study took three measurements."),
+        ("An unrelated abstract.", "A different abstract."),
+    ])
+    write_pairs(second, "second", [
+        (failed, ""),
+        (common, "Researchers collected samples."),
+    ])
+
+    report = evaluate_pair_files([first, second], split="test")
+
+    assert report["shared_sources"] == 2
+    assert report["scored_sources"] == 1
+    first_run, second_run = report["runs"]
+    assert first_run["unmatched_sources"] == 1
+    assert first_run["mean_metrics"]["numbers_match"] == 1
+    assert second_run["mean_metrics"]["numbers_match"] == 0
+    assert second_run["failed_shared_labels"] == 1
+    assert first_run["pairs"][0]["source_hash"] == second_run["pairs"][0]["source_hash"]
+    assert second_run["pairs"][0]["line_number"] == 2
+
+    second.write_text(
+        second.read_text().replace(common, "A different source.").replace(failed, "Another source.")
+    )
+    with pytest.raises(ValueError, match="No source texts are shared"):
+        evaluate_pair_files([first, second], split="test")
+
+
+def test_semantic_comparison_uses_original_text_once_for_all_runs(tmp_path, monkeypatch):
+    source = "The study counted four stars."
+    rewrites = ["The researchers counted four stars.", "The weather was rainy."]
+    files = [tmp_path / "first.jsonl", tmp_path / "second.jsonl"]
+    for path, target in zip(files, rewrites):
+        path.write_text(json.dumps({"source": source, "target": target}) + "\n")
+
+    encoder = object()
+    calls = []
+
+    def load_encoder(name):
+        assert name == DEFAULT_SIMILARITY_MODEL
+        return encoder
+
+    def encode(model, texts):
+        assert model is encoder
+        calls.extend(texts)
+        return torch.tensor([[0.0, 1.0] if text == rewrites[1] else [1.0, 0.0] for text in texts])
+
+    monkeypatch.setattr("sentence_transformers.SentenceTransformer", load_encoder)
+    monkeypatch.setattr("dejargonizer.evaluate_pairs.encode_full_texts", encode)
+
+    report = evaluate_pair_files(files, semantic=True, semantic_threshold=0.8)
+
+    assert calls == [source, *rewrites]
+    assert report["semantic_similarity"]["threshold"] == 0.8
+    first, second = report["runs"]
+    assert first["mean_metrics"]["semantic_similarity"] == 1
+    assert second["mean_metrics"]["below_semantic_threshold"] == 1
+    assert second["pairs"][0]["metrics"]["semantic_similarity"] == 0
