@@ -9,6 +9,7 @@ data/interim/
 data/labeled/
 data/processed/
 artifacts/
+ollama/
 .env
 start.sh
 *.log
