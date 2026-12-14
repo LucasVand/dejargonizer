@@ -50,10 +50,13 @@ for device in $devices; do
     uuid=${device#*=}
     host="127.0.0.1:$port"
     log_prefix="./ollama/gpu-$gpu-pid-"
-    # Vulkan can discover GPUs outside the CUDA visibility mask.
+    # Restrict GPU visibility and reduce the KV cache's VRAM footprint.
     nohup sh -c '
         exec env CUDA_VISIBLE_DEVICES="$2" OLLAMA_VULKAN=0 \
-            GGML_VK_VISIBLE_DEVICES=-1 OLLAMA_HOST="$3" ollama serve >>"$1$$.log" 2>&1
+            GGML_VK_VISIBLE_DEVICES=-1 OLLAMA_SCHED_SPREAD=0 \
+            OLLAMA_FLASH_ATTENTION="${OLLAMA_FLASH_ATTENTION:-1}" \
+            OLLAMA_KV_CACHE_TYPE="${OLLAMA_KV_CACHE_TYPE:-q8_0}" \
+            OLLAMA_HOST="$3" ollama serve >>"$1$$.log" 2>&1
     ' sh "$log_prefix" "$uuid" "$host" </dev/null >/dev/null 2>&1 &
     pid=$!
     printf 'GPU %s (%s)  http://%s  PID %s  %s\n' "$gpu" "$uuid" "$host" "$pid" "$log_prefix$pid.log"
