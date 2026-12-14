@@ -1,6 +1,7 @@
 README.md
 pyproject.toml
 src/dejargonizer/__init__.py
+src/dejargonizer/check_overlap.py
 src/dejargonizer/combine_pairs.py
 src/dejargonizer/evaluate.py
 src/dejargonizer/evaluate_pairs.py

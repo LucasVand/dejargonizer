@@ -1,4 +1,5 @@
 [console_scripts]
+check-overlap = dejargonizer.check_overlap:main
 check-similarity = dejargonizer.similarity:main
 check-training-device = dejargonizer.train:check_device
 combine-pairs = dejargonizer.combine_pairs:main
