@@ -65,6 +65,14 @@ def _status_message(pending_count: int, total_count: int) -> str:
     )
 
 
+def _format_duration(total_seconds: float) -> str:
+    minutes, seconds = divmod(round(total_seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    prefix = f"{days}d {hours:02d}h" if days else f"{hours}h"
+    return f"{prefix} {minutes:02d}m {seconds:02d}s"
+
+
 def _performance_message(
     processed: int,
     pending: int,
@@ -75,17 +83,13 @@ def _performance_message(
 ) -> str:
     rate = processed / elapsed if elapsed > 0 else 0.0
     remaining = max(pending - processed, 0)
-    eta = "unknown"
-    if rate > 0:
-        minutes, seconds = divmod(round(remaining / rate), 60)
-        hours, minutes = divmod(minutes, 60)
-        eta = f"{hours}h {minutes:02d}m {seconds:02d}s"
+    eta = _format_duration(remaining / rate) if rate > 0 else "unknown"
     total = existing + pending if total is None else total
     completed = min(existing + processed, total)
     return (
         f"Progress: {completed}/{total} records; "
         f"{processed}/{pending} new requests; "
-        f"{rate:.2f} queries/s; elapsed {elapsed:.0f}s; ETA {eta}"
+        f"{rate:.2f} queries/s; elapsed {_format_duration(elapsed)}; ETA {eta}"
     )
 
 
@@ -254,7 +258,7 @@ async def _write_pending_labels(
 
     elapsed = time.monotonic() - started_at
     print(
-        f"Labeling finished: {processed} records in {elapsed:.0f}s; "
+        f"Labeling finished: {processed} records in {_format_duration(elapsed)}; "
         f"{processed / elapsed if elapsed else 0.0:.2f} records/s",
         flush=True,
     )

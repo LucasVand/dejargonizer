@@ -115,12 +115,17 @@ def test_resume_warns_when_output_contains_a_different_prompt(tmp_path, monkeypa
 def test_performance_message_reports_rate_and_eta():
     message = _performance_message(processed=25, pending=100, elapsed=50)
     assert "0.50 queries/s" in message
+    assert "elapsed 0h 00m 50s" in message
     assert "ETA 0h 02m 30s" in message
 
 
-def test_performance_message_reports_eta_in_hours():
-    message = _performance_message(processed=1, pending=2, elapsed=3665)
-    assert "ETA 1h 01m 05s" in message
+@pytest.mark.parametrize(
+    ("elapsed", "duration"),
+    [(3665, "1h 01m 05s"), (86400, "1d 00h 00m 00s"), (183845, "2d 03h 04m 05s")],
+)
+def test_performance_message_uses_same_format_for_elapsed_and_eta(elapsed, duration):
+    message = _performance_message(processed=1, pending=2, elapsed=elapsed)
+    assert f"elapsed {duration}; ETA {duration}" in message
 
 
 def test_performance_message_reports_unknown_eta_before_first_result():
