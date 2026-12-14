@@ -83,7 +83,17 @@ def test_prompt_selection_controls_ollama_request_and_label(
 def test_performance_message_reports_rate_and_eta():
     message = _performance_message(processed=25, pending=100, elapsed=50)
     assert "0.50 queries/s" in message
-    assert "ETA 150s" in message
+    assert "ETA 0h 02m 30s" in message
+
+
+def test_performance_message_reports_eta_in_hours():
+    message = _performance_message(processed=1, pending=2, elapsed=3665)
+    assert "ETA 1h 01m 05s" in message
+
+
+def test_performance_message_reports_unknown_eta_before_first_result():
+    message = _performance_message(processed=0, pending=100, elapsed=1)
+    assert "ETA unknown" in message
 
 
 def test_performance_message_includes_existing_records():

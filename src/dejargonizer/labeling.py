@@ -71,8 +71,11 @@ def _performance_message(
 ) -> str:
     rate = processed / elapsed if elapsed > 0 else 0.0
     remaining = max(pending - processed, 0)
-    eta_seconds = remaining / rate if rate > 0 else None
-    eta = "unknown" if eta_seconds is None else f"{eta_seconds:.0f}s"
+    eta = "unknown"
+    if rate > 0:
+        minutes, seconds = divmod(round(remaining / rate), 60)
+        hours, minutes = divmod(minutes, 60)
+        eta = f"{hours}h {minutes:02d}m {seconds:02d}s"
     total = existing + pending if total is None else total
     completed = min(existing + processed, total)
     return (
