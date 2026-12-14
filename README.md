@@ -105,9 +105,24 @@ generate-pairs --input data/interim/abstracts.jsonl --output data/labeled/abstra
   --model qwen3:4b-instruct --endpoints http://localhost:11434 http://localhost:11435
 ```
 
-The command writes labels to one JSONL file in completion order. If an endpoint returns an
-HTTP error or times out, the labeler pauses it for that run and queues its record for a healthy
-endpoint. If all endpoints fail, the saved labels are available to resume from the same file.
+The terminal display shows a progress bar, estimated time remaining, elapsed time, and overall
+throughput. Each endpoint shows its request rate, successes, failures, and whether it is busy,
+idle, or waiting to retry. The `retry in` field counts down for each waiting endpoint and shows
+`--` for the other endpoints. Redirected output flushes a new snapshot every second by default.
+Use `--progress-interval` to change how often it updates.
+
+```bash
+generate-pairs --input data/interim/abstracts.jsonl > generate-pairs.log 2>&1
+```
+
+Follow the log in another terminal with `tail -f generate-pairs.log`.
+
+The command writes labels to one JSONL file in completion order. HTTP errors and timeouts send
+the record back to the shared queue and put the endpoint on a retry delay. The delay starts at
+`--retry-delay` seconds (default 2), grows with the square of the consecutive failure count,
+and tops out at `--max-retry-delay` seconds (default 240). A successful reply resets the delay.
+Retries continue while records are pending. After an interruption, rerun with the same output
+file to resume from the saved labels.
 
 `--temperature` and `--max-tokens` control generation. The token limit defaults to 512.
 The default rewrite prompt is `v2`. Use `--prompt v1` for the original prompt or

@@ -1,12 +1,19 @@
 import asyncio
 import hashlib
 import json
+import time
 from collections import Counter
 
 import httpx
 import pytest
 
-from dejargonizer.labeling import SYSTEM_PROMPTS, _performance_message, label_records, main
+from dejargonizer.labeling import (
+    SYSTEM_PROMPTS,
+    _EndpointState,
+    _performance_message,
+    label_records,
+    main,
+)
 
 
 def test_split_filter_only_labels_requested_records(tmp_path, monkeypatch):
@@ -147,7 +154,17 @@ def test_performance_message_includes_existing_records():
         total=20000,
     )
     assert "Progress: 3657/20000 records" in message
-    assert "8/16351 new requests" in message
+    assert "8/16351 new records" in message
+    assert "[####--------------------] 18.3%" in message
+
+
+def test_endpoint_progress_shows_remaining_retry_time():
+    state = _EndpointState("http://localhost:11434", retry_at=250)
+    assert "waiting  retry in 0h 04m 00s" in state.progress_line(now=10, elapsed=1)
+    assert "waiting  retry in 0h 00m 05s" in state.progress_line(now=245.5, elapsed=236.5)
+    assert "idle  retry in --" in state.progress_line(now=250, elapsed=241)
+    state.busy = True
+    assert "busy  retry in --" in state.progress_line(now=251, elapsed=242)
 
 
 def test_labeling_ignores_malformed_existing_output(tmp_path, monkeypatch):
@@ -211,7 +228,20 @@ def test_multiple_endpoints_take_work_as_they_finish(tmp_path, monkeypatch):
     assert requests == {slow_endpoint: 1, fast_endpoint: 2}
 
 
-def test_failed_endpoint_hands_off_to_a_healthy_one(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("response_kwargs", "expected_error"),
+    [
+        (None, "connection refused"),
+        (
+            {"json": {"error": "runner exited\nwhile generating"}},
+            "HTTP 500: runner exited while generating",
+        ),
+        ({"text": "Internal Server Error"}, "500 Internal Server Error"),
+    ],
+)
+def test_failed_endpoint_hands_off_to_a_healthy_one(
+    tmp_path, monkeypatch, capsys, response_kwargs, expected_error,
+):
     source = tmp_path / "source.jsonl"
     output = tmp_path / "labels.jsonl"
     source.write_text("".join(
@@ -225,7 +255,12 @@ def test_failed_endpoint_hands_off_to_a_healthy_one(tmp_path, monkeypatch):
     async def simplify(source, *, endpoint, **kwargs):
         requests[endpoint] += 1
         if endpoint == bad_endpoint:
-            raise httpx.ConnectError("connection refused")
+            if response_kwargs is None:
+                raise httpx.ConnectError("connection refused")
+            response = httpx.Response(
+                500, request=httpx.Request("POST", f"{endpoint}/api/chat"), **response_kwargs,
+            )
+            response.raise_for_status()
         return f"This is a plain version of {source}"
 
     monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
@@ -234,29 +269,70 @@ def test_failed_endpoint_hands_off_to_a_healthy_one(tmp_path, monkeypatch):
     assert {row["id"] for row in rows} == {"0", "1"}
     assert all(row["issues"] == [] for row in rows)
     assert requests == {bad_endpoint: 1, good_endpoint: 2}
+    assert expected_error in capsys.readouterr().err
 
 
-def test_saved_labels_survive_an_endpoint_outage(tmp_path, monkeypatch):
+def test_retry_delay_grows_quadratically_and_resets_after_success(tmp_path, monkeypatch, capsys):
     source = tmp_path / "source.jsonl"
     output = tmp_path / "labels.jsonl"
     source.write_text("".join(
         json.dumps({"id": str(index), "split": "train", "source": text}) + "\n"
         for index, text in enumerate(("First abstract.", "Second abstract."))
     ))
-    calls = Counter()
+    attempts = []
 
     async def simplify(source, **kwargs):
-        calls[source] += 1
-        if source == "Second abstract." and calls[source] == 1:
+        attempts.append(time.monotonic())
+        if len(attempts) in (1, 2, 3, 5):
             raise httpx.ReadTimeout("endpoint stalled")
         return f"Plain version of {source}"
 
     monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
-    with pytest.raises(RuntimeError, match=r"outstanding records \(1\)"):
-        label_records(source, output, model="test")
-    assert json.loads(output.read_text())["id"] == "0"
+    label_records(source, output, model="test", retry_delay=0.005, max_retry_delay=0.03)
+    assert len(attempts) == 6
+    for index, delay in [(0, 0.005), (1, 0.02), (2, 0.03), (4, 0.005)]:
+        assert attempts[index + 1] - attempts[index] >= delay - 0.001
+    captured = capsys.readouterr()
+    assert captured.err.count("Endpoint retry in 0.005s.") == 2
+    assert "Endpoint retry in 0.02s." in captured.err
+    assert "Endpoint retry in 0.03s." in captured.err
+    assert "http://localhost:11434  busy" in captured.out
+    assert "2 succeeded  4 failed" in captured.out
+    assert "Progress: 2/2 records [########################] 100.0%" in captured.out
+    assert "\x1b" not in captured.out
 
     label_records(source, output, model="test")
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    assert [row["id"] for row in rows] == ["0", "1"]
-    assert calls == {"First abstract.": 1, "Second abstract.": 2}
+    assert sorted(row["id"] for row in rows) == ["0", "1"]
+    assert len(attempts) == 6
+
+
+def test_endpoint_retries_while_another_request_is_still_in_flight(tmp_path, monkeypatch):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text("".join(
+        json.dumps({"id": str(index), "split": "train", "source": f"Abstract {index}."}) + "\n"
+        for index in range(2)
+    ))
+    retrying_endpoint = "http://localhost:11434"
+    slow_endpoint = "http://localhost:11435"
+    recovered = asyncio.Event()
+    requests = Counter()
+
+    async def simplify(source, *, endpoint, **kwargs):
+        requests[endpoint] += 1
+        if endpoint == retrying_endpoint:
+            if requests[endpoint] == 1:
+                raise httpx.ConnectError("endpoint unavailable")
+            recovered.set()
+        else:
+            await asyncio.wait_for(recovered.wait(), timeout=2)
+        return f"Plain version of {source}"
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    label_records(
+        source, output, model="test", endpoints=[retrying_endpoint, slow_endpoint], retry_delay=0.005,
+    )
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert sorted(row["id"] for row in rows) == ["0", "1"]
+    assert requests == {retrying_endpoint: 2, slow_endpoint: 1}

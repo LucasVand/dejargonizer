@@ -7,9 +7,13 @@ import asyncio
 import hashlib
 import json
 import math
+import os
+import shutil
 import sys
+import textwrap
 import time
 from collections import Counter, deque
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, TextIO
@@ -21,6 +25,9 @@ from .quality import clean_target, validate_target
 
 DEFAULT_ENDPOINT = "http://localhost:11434"
 DEFAULT_PROMPT_VERSION = "v2"
+DEFAULT_RETRY_DELAY = 2.0
+DEFAULT_MAX_RETRY_DELAY = 240.0
+DEFAULT_PROGRESS_INTERVAL = 1.0
 
 SYSTEM_PROMPTS = {
     "v1": """Rewrite the technical English aggressively for a general audience with no
@@ -104,11 +111,83 @@ def _performance_message(
     eta = _format_duration(remaining / rate) if rate > 0 else "unknown"
     total = existing + pending if total is None else total
     completed = min(existing + processed, total)
+    fraction = completed / total if total else 1.0
+    filled = int(fraction * 24)
+    bar = "#" * filled + "-" * (24 - filled)
     return (
-        f"Progress: {completed}/{total} records; "
-        f"{processed}/{pending} new requests; "
+        f"Progress: {completed}/{total} records [{bar}] {fraction:.1%}\n"
+        f"{processed}/{pending} new records; "
         f"{rate:.2f} queries/s; elapsed {_format_duration(elapsed)}; ETA {eta}"
     )
+
+
+@dataclass
+class _EndpointState:
+    url: str
+    busy: bool = False
+    successes: int = 0
+    failures: int = 0
+    consecutive_failures: int = 0
+    retry_at: float = 0.0
+
+    def progress_line(self, now: float, elapsed: float) -> str:
+        retry_in = "--"
+        if self.busy:
+            status = "busy"
+        elif self.retry_at > now:
+            status = "waiting"
+            retry_in = _format_duration(math.ceil(self.retry_at - now))
+        else:
+            status = "idle"
+        rate = (self.successes + self.failures) / elapsed if elapsed else 0.0
+        return (
+            f"  {self.url}  {status}  retry in {retry_in}  {rate:.2f} queries/s  "
+            f"{self.successes:,} succeeded  {self.failures:,} failed"
+        )
+
+
+class _ProgressDisplay:
+    def __init__(self, stream: TextIO, interval: float) -> None:
+        self.stream = stream
+        self.interactive = stream.isatty() and os.environ.get("TERM") != "dumb"
+        self.interval = interval
+        self._lines = 0
+
+    def _clear(self) -> None:
+        if self._lines:
+            self.stream.write(f"\x1b[{self._lines}F\x1b[J")
+            self._lines = 0
+
+    def update(self, message: str) -> None:
+        self._clear()
+        if self.interactive:
+            size = shutil.get_terminal_size()
+            lines = [
+                wrapped
+                for line in message.splitlines()
+                for wrapped in textwrap.wrap(line, width=max(1, size.columns - 1))
+            ]
+            message = "\n".join(lines)
+            if len(lines) < size.lines:
+                self._lines = len(lines)
+        print(message, file=self.stream, flush=True)
+
+    def notice(self, message: str) -> None:
+        self._clear()
+        print(message, file=sys.stderr, flush=True)
+
+
+def _http_error_detail(error: httpx.HTTPError) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        try:
+            body = error.response.json()
+        except ValueError:
+            body = None
+        message = body.get("error") if isinstance(body, dict) else None
+        if isinstance(message, str) and message.strip():
+            message = " ".join(message.split())
+            return f"HTTP {error.response.status_code}: {message}"
+    return str(error)
 
 
 async def _ollama_target(
@@ -195,42 +274,67 @@ async def _write_pending_labels(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    retry_delay: float,
+    max_retry_delay: float,
+    progress_interval: float,
     existing: int,
 ) -> None:
     started_at = time.monotonic()
     total_pending = len(pending)
     processed = 0
-    idle = deque(endpoints)
-    in_flight: dict[asyncio.Task[str], tuple[str, str, dict[str, Any]]] = {}
+    states = [_EndpointState(endpoint) for endpoint in endpoints]
+    in_flight: dict[asyncio.Task[str], tuple[_EndpointState, str, dict[str, Any]]] = {}
+    display = _ProgressDisplay(sys.stdout, progress_interval)
+    next_update = started_at
+
+    def show_progress(now: float) -> None:
+        elapsed = now - started_at
+        summary = _performance_message(processed, total_pending, elapsed, existing=existing)
+        display.update("\n".join([summary, *(state.progress_line(now, elapsed) for state in states)]))
 
     limits = httpx.Limits(max_connections=len(endpoints), max_keepalive_connections=len(endpoints))
     async with httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False) as client:
         try:
             while pending or in_flight:
-                while idle and pending:
-                    endpoint = idle.popleft()
+                now = time.monotonic()
+                for state in states:
+                    if not pending:
+                        break
+                    if state.busy or state.retry_at > now:
+                        continue
                     source_hash, record = pending.popleft()
                     task = asyncio.create_task(
                         _ollama_target(
                             record["source"],
                             client=client,
-                            endpoint=endpoint,
+                            endpoint=state.url,
                             model=model,
                             prompt_version=prompt_version,
                             temperature=temperature,
                             max_tokens=max_tokens,
                         )
                     )
-                    in_flight[task] = (endpoint, source_hash, record)
+                    state.busy = True
+                    in_flight[task] = (state, source_hash, record)
 
+                if now >= next_update:
+                    show_progress(now)
+                    next_update = now + display.interval
+                wake_at = next_update
+                if pending:
+                    for state in states:
+                        if not state.busy and state.retry_at > now:
+                            wake_at = min(wake_at, state.retry_at)
+                wait = max(0.0, wake_at - time.monotonic())
                 if not in_flight:
-                    raise RuntimeError(
-                        f"No Ollama endpoints available. "
-                        f"Rerun to process outstanding records ({len(pending)})."
-                    )
-                done, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.sleep(wait)
+                    continue
+                done, _ = await asyncio.wait(
+                    in_flight, timeout=wait, return_when=asyncio.FIRST_COMPLETED,
+                )
                 for task in done:
-                    endpoint, source_hash, record = in_flight.pop(task)
+                    state, source_hash, record = in_flight.pop(task)
+                    state.busy = False
                     item = {
                         "id": record["id"],
                         "split": record["split"],
@@ -244,42 +348,39 @@ async def _write_pending_labels(
                         target = clean_target(task.result())
                         item.update(target=target, issues=validate_target(record["source"], target))
                     except httpx.HTTPError as error:
-                        pending.appendleft((source_hash, record))
-                        print(
-                            f"Warning: {endpoint} failed for {record['id']} ({error}). "
-                            "Requeued the record and paused this endpoint for the run.",
-                            file=sys.stderr,
-                            flush=True,
+                        pending.append((source_hash, record))
+                        state.failures += 1
+                        state.consecutive_failures += 1
+                        delay = min(max_retry_delay, retry_delay * state.consecutive_failures**2)
+                        state.retry_at = time.monotonic() + delay
+                        display.notice(
+                            f"Warning: {state.url} failed for {record['id']} ({_http_error_detail(error)}). "
+                            f"Record requeued. Endpoint retry in {delay:g}s."
                         )
+                        next_update = 0.0
                         continue
                     except ValueError as error:
+                        state.failures += 1
                         item.update(target="", issues=["labeling_error"], error=str(error))
-                        print(f"ERROR for {record['id']}: {error}", file=sys.stderr, flush=True)
+                        display.notice(f"ERROR for {record['id']} from {state.url}: {error}")
+                        if display.interactive:
+                            next_update = 0.0
+                    else:
+                        state.successes += 1
+                        state.consecutive_failures = 0
+                        state.retry_at = 0.0
 
-                    idle.append(endpoint)
                     output.write(json.dumps(item, ensure_ascii=False) + "\n")
                     output.flush()
                     processed += 1
-                    print(
-                        _performance_message(
-                            processed,
-                            total_pending,
-                            time.monotonic() - started_at,
-                            existing=existing,
-                        ),
-                        flush=True,
-                    )
         finally:
             for task in in_flight:
                 task.cancel()
             await asyncio.gather(*in_flight, return_exceptions=True)
-
-    elapsed = time.monotonic() - started_at
-    print(
-        f"Labeling finished: {processed} records in {_format_duration(elapsed)}; "
-        f"{processed / elapsed if elapsed else 0.0:.2f} records/s",
-        flush=True,
-    )
+            for state in states:
+                state.busy = False
+                state.retry_at = 0.0
+            show_progress(time.monotonic())
 
 
 def label_records(
@@ -292,11 +393,20 @@ def label_records(
     temperature: float = 0.2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout: float = 300,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    max_retry_delay: float = DEFAULT_MAX_RETRY_DELAY,
+    progress_interval: float = DEFAULT_PROGRESS_INTERVAL,
     split_filter: str | None = None,
 ) -> None:
     if prompt_version not in SYSTEM_PROMPTS:
         choices = ", ".join(SYSTEM_PROMPTS)
         raise ValueError(f"Unknown prompt version {prompt_version!r}. Choose one of {choices}.")
+    if not math.isfinite(retry_delay) or retry_delay <= 0:
+        raise ValueError("--retry-delay must be a positive finite number of seconds")
+    if not math.isfinite(max_retry_delay) or max_retry_delay < retry_delay:
+        raise ValueError("--max-retry-delay must be finite and at least --retry-delay")
+    if not math.isfinite(progress_interval) or progress_interval <= 0:
+        raise ValueError("--progress-interval must be a positive finite number of seconds")
 
     endpoint_urls = []
     for endpoint in endpoints:
@@ -349,7 +459,6 @@ def label_records(
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("a", encoding="utf-8") as file:
         if pending:
-            print(f"Ollama endpoints: {', '.join(endpoint_urls)}", flush=True)
             asyncio.run(
                 _write_pending_labels(
                     pending,
@@ -360,6 +469,9 @@ def label_records(
                     temperature=temperature,
                     max_tokens=max_tokens,
                     timeout=timeout,
+                    retry_delay=retry_delay,
+                    max_retry_delay=max_retry_delay,
+                    progress_interval=progress_interval,
                     existing=existing,
                 )
             )
@@ -413,6 +525,18 @@ def main() -> None:
     parser.add_argument(
         "--timeout", type=float, default=300, help="Request timeout in seconds (default: %(default)s)"
     )
+    parser.add_argument(
+        "--retry-delay", type=float, default=DEFAULT_RETRY_DELAY,
+        help="Seconds to wait after the first endpoint failure (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--max-retry-delay", type=float, default=DEFAULT_MAX_RETRY_DELAY,
+        help="Maximum seconds between endpoint retries (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--progress-interval", type=float, default=DEFAULT_PROGRESS_INTERVAL,
+        help="Seconds between progress updates (default: %(default)s)",
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -431,6 +555,9 @@ def main() -> None:
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             timeout=args.timeout,
+            retry_delay=args.retry_delay,
+            max_retry_delay=args.max_retry_delay,
+            progress_interval=args.progress_interval,
             split_filter=args.split,
         )
     except KeyboardInterrupt:
