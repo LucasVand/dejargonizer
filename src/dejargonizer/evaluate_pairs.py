@@ -1,4 +1,4 @@
-"""Compare generated simplification pairs on shared source texts."""
+"""Compare generated simplification pairs on matched records."""
 
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ NUMBER_RE = re.compile(
     r"(?:[eE][+-]?\d+)?)([ \t]*%)?"
 )
 
+MatchKey = tuple[str, str]
+
 
 @dataclass(frozen=True)
 class Pair:
@@ -46,6 +48,10 @@ class Pair:
     issues: tuple[str, ...]
 
     @property
+    def source_hash(self) -> str:
+        return hashlib.sha256(self.source.encode("utf-8")).hexdigest()
+
+    @property
     def usable(self) -> bool:
         return (
             "labeling_error" not in self.issues
@@ -54,8 +60,8 @@ class Pair:
         )
 
 
-def _read_runs(path: Path, split: str | None) -> dict[tuple[str, str], dict[str, Pair]]:
-    runs: dict[tuple[str, str], dict[str, Pair]] = {}
+def _read_runs(path: Path, split: str | None) -> dict[tuple[str, str], dict[MatchKey, Pair]]:
+    runs: dict[tuple[str, str], dict[MatchKey, Pair]] = {}
     with path.open(encoding="utf-8") as file:
         for line_number, line in enumerate(file, start=1):
             if not line.strip():
@@ -80,16 +86,18 @@ def _read_runs(path: Path, split: str | None) -> dict[tuple[str, str], dict[str,
             model, prompt_version = row.get("label_model"), row.get("prompt_version")
             run_key = (str(model or "unknown"), str(prompt_version or "unknown"))
             pairs = runs.setdefault(run_key, {})
-            source_key = hashlib.sha256(source.encode("utf-8")).hexdigest()
-            record_id = row.get("id")
+            raw_id = row.get("id")
+            record_id = str(raw_id).strip() if raw_id is not None else ""
             pair = Pair(
-                line_number, str(record_id) if record_id is not None else None,
+                line_number, record_id or None,
                 source, target, tuple(issues),
             )
-            previous = pairs.setdefault(source_key, pair)
-            if previous.target != target or previous.issues != pair.issues:
+            key = ("id", record_id) if record_id else ("source_hash", pair.source_hash)
+            previous = pairs.setdefault(key, pair)
+            if previous.source != source or previous.target != target or previous.issues != pair.issues:
+                identity = f"ID {record_id!r}" if record_id else "source text"
                 raise ValueError(
-                    f"{path}:{line_number}: conflicting labels for the same source "
+                    f"{path}:{line_number}: conflicting labels for the same {identity} "
                     f"and model/prompt (first seen on line {previous.line_number})"
                 )
     if not runs:
@@ -224,25 +232,40 @@ def evaluate_pair_files(
         for path in paths
         for (model, version), pairs in _read_runs(path, split).items()
     ]
-    shared_sources = set(runs[0][3])
+    shared_records = set(runs[0][3])
     for _, _, _, pairs in runs[1:]:
-        shared_sources.intersection_update(pairs)
-    if not shared_sources:
-        raise ValueError("No source texts are shared across all runs. Compare labels from the same inputs.")
+        shared_records.intersection_update(pairs)
+    if not shared_records:
+        counts = "\n".join(
+            f"  {path} ({model}, {version}) has "
+            f"{sum(kind == 'id' for kind, _ in pairs):,} IDs across {len(pairs):,} records"
+            for path, model, version, pairs in runs
+        )
+        raise ValueError(
+            "No record IDs are shared across all runs, and no ID-less source texts match. "
+            "Compare labels generated from the same inputs.\n" + counts
+        )
 
-    shared_keys = [key for key in runs[0][3] if key in shared_sources]
+    shared_keys = [key for key in runs[0][3] if key in shared_records]
     scored_keys = [
         key for key in shared_keys if all(pairs[key].usable for _, _, _, pairs in runs)
     ]
+    differing_sources = {
+        key for key in shared_keys
+        if key[0] == "id" and len({" ".join(pairs[key].source.split()) for _, _, _, pairs in runs}) > 1
+    }
     encoder = None
     source_embeddings = None
+    source_indices = {}
     if semantic and scored_keys:
         from sentence_transformers import SentenceTransformer
 
         print(f"Loading semantic similarity encoder {DEFAULT_SIMILARITY_MODEL}", flush=True)
         encoder = SentenceTransformer(DEFAULT_SIMILARITY_MODEL)
-        print(f"Encoding {len(scored_keys):,} original texts", flush=True)
-        source_embeddings = encode_full_texts(encoder, [runs[0][3][key].source for key in scored_keys])
+        originals = list(dict.fromkeys(pairs[key].source for _, _, _, pairs in runs for key in scored_keys))
+        source_indices = {source: index for index, source in enumerate(originals)}
+        print(f"Encoding {len(originals):,} original texts", flush=True)
+        source_embeddings = encode_full_texts(encoder, originals)
 
     entries = []
     for path, model, version, pairs in runs:
@@ -252,7 +275,8 @@ def evaluate_pair_files(
         if encoder is not None and source_embeddings is not None:
             print(f"Scoring semantic similarity for {path} ({model}, {version})", flush=True)
             target_embeddings = encode_full_texts(encoder, [pairs[key].target for key in scored_keys])
-            semantic_scores = paired_cosine_similarity(source_embeddings, target_embeddings)
+            indices = [source_indices[pairs[key].source] for key in scored_keys]
+            semantic_scores = paired_cosine_similarity(source_embeddings[indices], target_embeddings)
 
         details = []
         metric_values: dict[str, list[float]] = {}
@@ -264,7 +288,8 @@ def evaluate_pair_files(
                 metrics["semantic_similarity"] = score
                 metrics["below_semantic_threshold"] = score < semantic_threshold
             details.append({
-                "source_hash": key, "id": pair.record_id, "line_number": pair.line_number,
+                "source_hash": pair.source_hash, "id": pair.record_id, "line_number": pair.line_number,
+                "source_text_differs": key in differing_sources,
                 "issues": pair.issues, "metrics": metrics,
             })
             for name, value in metrics.items():
@@ -291,6 +316,8 @@ def evaluate_pair_files(
         "length_tolerance_percent": 100 * length_tolerance,
         "rare_word_zipf_threshold": RARE_WORD_ZIPF,
         "shared_sources": len(shared_keys),
+        "shared_ids": sum(kind == "id" for kind, _ in shared_keys),
+        "shared_ids_with_different_sources": len(differing_sources),
         "scored_sources": len(scored_keys),
         "runs": entries,
     }
@@ -304,9 +331,12 @@ def evaluate_pair_files(
 
 def _print_summary(report: dict[str, Any]) -> None:
     print(
-        f"Scored {report['scored_sources']:,} of {report['shared_sources']:,} shared sources "
+        f"Scored {report['scored_sources']:,} of {report['shared_sources']:,} matched records "
         "with usable labels in every run."
     )
+    if differing := report["shared_ids_with_different_sources"]:
+        print(f"Warning: {differing:,} matching IDs have different source text across runs. "
+              "Scores use the original text from each run.")
     rows = (
         ("Rare words (source → label)", ("source_rare_word_rate", "target_rare_word_rate"), "p"),
         ("Rare words in easier edits", ("easier_replacement_rate",), "p"),

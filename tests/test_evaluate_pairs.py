@@ -54,39 +54,43 @@ def test_pair_evaluation_scores_the_same_sources_across_models(tmp_path):
     def write_pairs(path, model, pairs):
         path.write_text("".join(
             json.dumps({
-                "id": str(index), "split": "test", "source": source, "target": target,
+                "id": record_id, "split": "test", "source": source, "target": target,
                 "label_model": model, "prompt_version": "v2",
                 "issues": ["labeling_error"] if not target else [],
             }) + "\n"
-            for index, (source, target) in enumerate(pairs)
+            for record_id, source, target in pairs
         ))
 
     write_pairs(first, "first", [
-        (common, "Researchers collected 400 samples."),
-        (failed, "The second study took three measurements."),
-        ("An unrelated abstract.", "A different abstract."),
+        ("samples", common, "Researchers collected 400 samples."),
+        ("measurements", failed, "The second study took three measurements."),
+        ("unmatched", "An unrelated abstract.", "A different abstract."),
     ])
     write_pairs(second, "second", [
-        (failed, ""),
-        (common, "Researchers collected samples."),
+        ("measurements", failed, ""),
+        ("samples", "The study collected  400 samples.", "Researchers collected samples."),
     ])
 
     report = evaluate_pair_files([first, second], split="test")
 
     assert report["shared_sources"] == 2
+    assert report["shared_ids"] == 2
+    assert report["shared_ids_with_different_sources"] == 0
     assert report["scored_sources"] == 1
     first_run, second_run = report["runs"]
     assert first_run["unmatched_sources"] == 1
     assert first_run["mean_metrics"]["numbers_match"] == 1
     assert second_run["mean_metrics"]["numbers_match"] == 0
     assert second_run["failed_shared_labels"] == 1
-    assert first_run["pairs"][0]["source_hash"] == second_run["pairs"][0]["source_hash"]
+    assert first_run["pairs"][0]["id"] == second_run["pairs"][0]["id"] == "samples"
+    assert first_run["pairs"][0]["source_hash"] != second_run["pairs"][0]["source_hash"]
     assert second_run["pairs"][0]["line_number"] == 2
 
-    second.write_text(
-        second.read_text().replace(common, "A different source.").replace(failed, "Another source.")
-    )
-    with pytest.raises(ValueError, match="No source texts are shared"):
+    write_pairs(second, "second", [
+        ("different", common, "Researchers collected samples."),
+        ("another", failed, ""),
+    ])
+    with pytest.raises(ValueError, match="No record IDs are shared"):
         evaluate_pair_files([first, second], split="test")
 
 
@@ -120,3 +124,30 @@ def test_semantic_comparison_uses_original_text_once_for_all_runs(tmp_path, monk
     assert first["mean_metrics"]["semantic_similarity"] == 1
     assert second["mean_metrics"]["below_semantic_threshold"] == 1
     assert second["pairs"][0]["metrics"]["semantic_similarity"] == 0
+
+
+def test_same_id_scores_against_each_runs_own_source(tmp_path, monkeypatch):
+    files = [tmp_path / "first.jsonl", tmp_path / "second.jsonl"]
+    for path, count in zip(files, [30, 40]):
+        path.write_text(json.dumps({
+            "id": "samples",
+            "source": f"The study collected {count} samples.",
+            "target": f"Researchers collected {count} samples.",
+        }) + "\n")
+
+    monkeypatch.setattr("sentence_transformers.SentenceTransformer", lambda _: object())
+    monkeypatch.setattr(
+        "dejargonizer.evaluate_pairs.encode_full_texts",
+        lambda model, texts: torch.tensor(
+            [[1.0, 0.0] if "30" in text else [0.0, 1.0] for text in texts]
+        ),
+    )
+
+    report = evaluate_pair_files(files, semantic=True)
+
+    assert report["shared_ids_with_different_sources"] == 1
+    assert report["scored_sources"] == 1
+    for run in report["runs"]:
+        assert run["pairs"][0]["source_text_differs"]
+        assert run["mean_metrics"]["numbers_match"] == 1
+        assert run["mean_metrics"]["semantic_similarity"] == 1

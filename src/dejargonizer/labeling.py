@@ -47,7 +47,11 @@ Preserve every claim, comparison, condition, and limitation. Keep uncertainty wo
 “may” and “suggests.” Keep names, numbers, units, and equations accurate.
 
 Use short, direct sentences. Before answering, check that the main ideas are still present and
-that any remaining jargon is explained. Return only the rewritten text.""",
+that any remaining jargon is explained.
+
+Output only the rewritten passage as plain text. Begin with its first sentence and stop after
+its last sentence. Omit prefaces, headings, labels, notes, and comments about your edits,
+including “Here's the rewritten text” and “Note: I've kept the main ideas and technical terms.”""",
 }
 
 
