@@ -9,7 +9,7 @@ import json
 import math
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, TextIO
@@ -123,10 +123,11 @@ async def _ollama_target(
     return target.strip()
 
 
-def _completed_hashes(output: Path) -> set[str]:
+def _read_completed_labels(output: Path) -> tuple[set[str], Counter[str]]:
     completed: set[str] = set()
+    prompt_versions: Counter[str] = Counter()
     if not output.exists():
-        return completed
+        return completed, prompt_versions
 
     valid_lines = []
     needs_repair = False
@@ -144,6 +145,9 @@ def _completed_hashes(output: Path) -> set[str]:
                 print(f"Warning: ignoring labeled-output line {line_number}: {error}", file=sys.stderr)
                 continue
             completed.add(item["source_hash"])
+            prompt_version = item.get("prompt_version")
+            if isinstance(prompt_version, str) and prompt_version:
+                prompt_versions[prompt_version] += 1
             valid_lines.append(line.rstrip(b"\r\n") + b"\n")
             needs_repair |= not line.endswith(b"\n")
 
@@ -156,7 +160,7 @@ def _completed_hashes(output: Path) -> set[str]:
             temporary_path.replace(output)
         finally:
             temporary_path.unlink(missing_ok=True)
-    return completed
+    return completed, prompt_versions
 
 
 async def _write_pending_labels(
@@ -302,11 +306,22 @@ def label_records(
                 source_hash = hashlib.sha256(record["source"].encode()).hexdigest()
                 records.setdefault(source_hash, record)
 
-    completed = _completed_hashes(output)
+    completed, existing_prompts = _read_completed_labels(output)
     pending = deque(
         (source_hash, record) for source_hash, record in records.items() if source_hash not in completed
     )
     existing = len(records) - len(pending)
+    other_prompts = [
+        f"{version} ({count:,})" for version, count in sorted(existing_prompts.items())
+        if version != prompt_version
+    ]
+    if other_prompts:
+        print(
+            f"Warning: {output} already contains labels from {', '.join(other_prompts)}. "
+            f"New labels will use {prompt_version}. Choose a fresh --output for a single-prompt file.",
+            file=sys.stderr,
+            flush=True,
+        )
     print(_status_message(len(pending), len(records)), flush=True)
 
     output.parent.mkdir(parents=True, exist_ok=True)

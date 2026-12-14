@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, stdev
 from typing import Any
 
 import textstat
@@ -309,6 +309,12 @@ def evaluate_pair_files(
                 name: round(fmean(values), 6) if values else None
                 for name, values in metric_values.items()
             },
+            "stddev_metrics": {
+                name: round(stdev(values), 6) if len(values) > 1 else None
+                for name, values in metric_values.items()
+                if values and not isinstance(values[0], bool)
+            },
+            "metric_counts": {name: len(values) for name, values in metric_values.items()},
             "pairs": details,
         })
     report = {
@@ -327,6 +333,17 @@ def evaluate_pair_files(
             "threshold": semantic_threshold,
         }
     return report
+
+
+def _format_metric(mean: float | None, deviation: float | None, style: str) -> str:
+    if mean is None:
+        return "n/a"
+    if style == "p":
+        return f"{mean:.1%}" if deviation is None else f"{mean:.1%} ± {deviation * 100:.1f} pp"
+    formatted = format(mean, style)
+    if deviation is not None:
+        formatted += f" ± {format(deviation, style.lstrip('+'))}"
+    return formatted
 
 
 def _print_summary(report: dict[str, Any]) -> None:
@@ -367,13 +384,10 @@ def _print_summary(report: dict[str, Any]) -> None:
     for label, names, style in rows:
         row = [label]
         for run in runs:
-            values = []
-            for name in names:
-                value = run["mean_metrics"].get(name)
-                if value is None:
-                    values.append("n/a")
-                else:
-                    values.append(f"{value:.1%}" if style == "p" else format(value, style))
+            values = [
+                _format_metric(run["mean_metrics"].get(name), run["stddev_metrics"].get(name), style)
+                for name in names
+            ]
             row.append(" → ".join(values))
         table.append(row)
 
@@ -381,6 +395,8 @@ def _print_summary(report: dict[str, Any]) -> None:
     print()
     for row in table:
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+    if any(value is not None for run in runs for value in run["stddev_metrics"].values()):
+        print("\n± shows sample standard deviation across pairs. pp means percentage points.")
 
 
 def main() -> None:

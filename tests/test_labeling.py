@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from collections import Counter
 
@@ -48,12 +49,15 @@ def test_prompt_selection_controls_ollama_request_and_label(
 ):
     source = tmp_path / "source.jsonl"
     output = tmp_path / "labels.jsonl"
-    source.write_text(json.dumps({
-        "id": "test", "split": "train", "source": "A technical sentence."
-    }) + "\n")
+    source.write_text("".join(
+        json.dumps({"id": str(index), "split": "train", "source": f"Technical sentence {index}."}) + "\n"
+        for index in range(3)
+    ))
+    endpoints_seen = Counter()
 
     def respond(request):
-        assert request.url == "http://ollama.test/api/chat"
+        assert request.url.path == "/api/chat"
+        endpoints_seen[request.url.host] += 1
         payload = json.loads(request.content)
         assert payload["options"]["num_predict"] == 512
         assert payload["messages"][0] == {
@@ -70,14 +74,42 @@ def test_prompt_selection_controls_ollama_request_and_label(
     monkeypatch.setattr(
         "sys.argv", [
             "generate-pairs", "--input", str(source), "--output", str(output),
-            "--endpoint", "http://ollama.test", *prompt_args,
+            "--endpoints", "http://first.test", "http://second.test", *prompt_args,
         ],
     )
     main()
 
-    row = json.loads(output.read_text())
-    assert row["target"] == "A simple explanation."
-    assert row["prompt_version"] == expected_version
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert len(rows) == 3
+    assert all(row["target"] == "A simple explanation." for row in rows)
+    assert {row["prompt_version"] for row in rows} == {expected_version}
+    assert set(endpoints_seen) == {"first.test", "second.test"}
+
+
+def test_resume_warns_when_output_contains_a_different_prompt(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    first = {"id": "first", "split": "train", "source": "The first example."}
+    second = {"id": "second", "split": "train", "source": "The second example."}
+    source.write_text("".join(json.dumps(row) + "\n" for row in (first, second)))
+    output.write_text(json.dumps({
+        **first,
+        "target": "An existing rewrite.",
+        "source_hash": hashlib.sha256(first["source"].encode()).hexdigest(),
+        "prompt_version": "v2",
+    }) + "\n")
+
+    async def simplify(text, *, prompt_version, **kwargs):
+        assert text == second["source"]
+        assert prompt_version == "v1"
+        return "A new rewrite."
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    label_records(source, output, model="test", prompt_version="v1")
+
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [row["prompt_version"] for row in rows] == ["v2", "v1"]
+    assert "already contains labels from v2 (1)" in capsys.readouterr().err
 
 
 def test_performance_message_reports_rate_and_eta():

@@ -3,7 +3,7 @@ import json
 import pytest
 import torch
 
-from dejargonizer.evaluate_pairs import Pair, _pair_metrics, evaluate_pair_files
+from dejargonizer.evaluate_pairs import Pair, _pair_metrics, _print_summary, evaluate_pair_files
 from dejargonizer.similarity import DEFAULT_SIMILARITY_MODEL
 
 
@@ -43,6 +43,29 @@ def test_pair_metrics_distinguish_dropped_words_from_easier_replacements():
     assert not metrics["within_length_tolerance"]
     assert not metrics["numbers_match"]
     assert metrics["missing_numbers"] == 1
+
+
+def test_pair_summary_reports_sample_spread_for_numeric_metrics(tmp_path, capsys):
+    path = tmp_path / "pairs.jsonl"
+    path.write_text("".join(
+        json.dumps({"source": source, "target": target}) + "\n"
+        for source, target in (
+            ("The study measured 20 signals.", "They measured the 20 signals."),
+            ("The group measured changes.", "Changes measured."),
+        )
+    ))
+
+    report = evaluate_pair_files([path])
+    run = report["runs"][0]
+    assert run["mean_metrics"]["target_source_word_ratio"] == 0.75
+    assert run["stddev_metrics"]["target_source_word_ratio"] == pytest.approx(0.353553)
+    assert run["stddev_metrics"]["source_number_retention"] is None
+    assert run["metric_counts"]["source_number_retention"] == 1
+    assert run["mean_metrics"]["within_length_tolerance"] == 0.5
+    assert "within_length_tolerance" not in run["stddev_metrics"]
+
+    _print_summary(report)
+    assert "75.0% ± 35.4 pp" in capsys.readouterr().out
 
 
 def test_pair_evaluation_scores_the_same_sources_across_models(tmp_path):

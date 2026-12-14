@@ -102,7 +102,9 @@ endpoint. If all endpoints fail, the saved labels are available to resume from t
 `--temperature` and `--max-tokens` control generation. The token limit defaults to 512.
 The default rewrite prompt is `v2`. Pass `--prompt v1` to use the original prompt or
 `--prompt v2` to choose the revised prompt explicitly. Each new pair records the selected
-version. Use separate output files when comparing prompts on the same sources.
+version. Use separate output files when comparing prompts on the same sources. When
+resuming a file that already contains another prompt version, the command warns about
+the mixed versions and skips the sources already labeled.
 
 The default label output is `data/labeled/pilot.jsonl`.
 
@@ -137,9 +139,12 @@ evaluate-pairs data/labeled/llama.jsonl data/labeled/qwen.jsonl \
   `--semantic-threshold` (0.70 by default). Long texts are encoded in chunks so the score
   includes the full text. The encoder may download on first use.
 
-Pass `--split test` to compare one split. The optional JSON report includes per-pair scores
-and source line numbers for review. Read semantic similarity alongside the number and length
-checks. A rewrite can stay on the same topic while changing a fact.
+Pass `--split test` to compare one split. Numeric averages show sample standard deviation
+when at least two pairs contribute to the metric. Percentage spreads use percentage points
+(`pp`). Totals and percentages of pairs meeting a condition are shown as single values.
+The optional JSON report includes per-metric sample counts, per-pair scores, and source line
+numbers. Read semantic similarity alongside the number and length checks. A rewrite can stay
+on the same topic while changing a fact.
 
 ### `check-similarity`
 
