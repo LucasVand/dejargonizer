@@ -42,7 +42,12 @@ def test_split_filter_only_labels_requested_records(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("prompt_args", "expected_version"),
-    [([], "v2"), (["--prompt", "v1"], "v1"), (["--prompt-version", "v1"], "v1")],
+    [
+        ([], "v2"),
+        (["--prompt", "v1"], "v1"),
+        (["--prompt-version", "v1"], "v1"),
+        (["--prompt", "v3"], "v3"),
+    ],
 )
 def test_prompt_selection_controls_ollama_request_and_label(
     tmp_path, monkeypatch, prompt_args, expected_version

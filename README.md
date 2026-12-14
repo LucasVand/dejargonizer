@@ -100,11 +100,12 @@ HTTP error or times out, the labeler pauses it for that run and queues its recor
 endpoint. If all endpoints fail, the saved labels are available to resume from the same file.
 
 `--temperature` and `--max-tokens` control generation. The token limit defaults to 512.
-The default rewrite prompt is `v2`. Pass `--prompt v1` to use the original prompt or
-`--prompt v2` to choose the revised prompt explicitly. Each new pair records the selected
-version. Use separate output files when comparing prompts on the same sources. When
-resuming a file that already contains another prompt version, the command warns about
-the mixed versions and skips the sources already labeled.
+The default rewrite prompt is `v2`. Use `--prompt v1` for the original prompt or
+`--prompt v3` for short sentences with more explicit instructions to preserve measurements,
+equations, and the direction of comparisons. Each new pair records the selected version.
+Use separate output files when comparing prompts on the same sources. When resuming a file
+that already contains another prompt version, the command warns about the mixed versions
+and skips the sources already labeled.
 
 The default label output is `data/labeled/pilot.jsonl`.
 

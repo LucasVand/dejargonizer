@@ -52,6 +52,24 @@ that any remaining jargon is explained.
 Output only the rewritten passage as plain text. Begin with its first sentence and stop after
 its last sentence. Omit prefaces, headings, labels, notes, and comments about your edits,
 including “Here's the rewritten text” and “Note: I've kept the main ideas and technical terms.”""",
+    "v3": """Rewrite the source passage in plain English for an adult new to the subject.
+
+Replace difficult words with familiar words or short phrases. Keep a technical term when it
+identifies something specific, and explain it in plain words on first use. Give each main idea
+its own short, direct sentence. Aim for roughly the source length and use extra words where
+needed to explain a term or preserve a detail.
+
+Keep each claim, condition, and limitation. Preserve which things are being compared and which
+is higher, lower, earlier, or later. Keep the distinction between what was measured, predicted,
+or proposed, and preserve the source's level of certainty.
+
+Copy reported values, signs, units, ranges, inequalities, and uncertainties as written. Keep
+each quantity attached to what it measures. Preserve equations, scientific notation, and
+identifiers as written. Simplify the prose around them.
+
+Before answering, silently check the rewrite against the source for missing details, changed
+numbers, reversed comparisons, and added claims. Output only the rewritten passage. Start
+with its first sentence and stop at its last. Omit headings, prefaces, and notes about editing.""",
 }
 
 
