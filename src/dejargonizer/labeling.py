@@ -147,10 +147,11 @@ class _EndpointState:
 
 
 class _ProgressDisplay:
-    def __init__(self, stream: TextIO, interval: float) -> None:
+    def __init__(self, stream: TextIO, interval: float, *, live_log: bool) -> None:
         self.stream = stream
         self.interactive = stream.isatty() and os.environ.get("TERM") != "dumb"
         self.interval = interval
+        self.live_log = live_log
         self._lines = 0
 
     def _clear(self) -> None:
@@ -170,6 +171,9 @@ class _ProgressDisplay:
             message = "\n".join(lines)
             if len(lines) < size.lines:
                 self._lines = len(lines)
+        elif self.live_log:
+            # Start each frame at the top so a viewer can attach mid-run.
+            message = f"\x1b[H\x1b[2J{message}"
         print(message, file=self.stream, flush=True)
 
     def notice(self, message: str) -> None:
@@ -277,6 +281,7 @@ async def _write_pending_labels(
     retry_delay: float,
     max_retry_delay: float,
     progress_interval: float,
+    live_log: bool,
     existing: int,
 ) -> None:
     started_at = time.monotonic()
@@ -284,7 +289,7 @@ async def _write_pending_labels(
     processed = 0
     states = [_EndpointState(endpoint) for endpoint in endpoints]
     in_flight: dict[asyncio.Task[str], tuple[_EndpointState, str, dict[str, Any]]] = {}
-    display = _ProgressDisplay(sys.stdout, progress_interval)
+    display = _ProgressDisplay(sys.stdout, progress_interval, live_log=live_log)
     next_update = started_at
 
     def show_progress(now: float) -> None:
@@ -396,6 +401,7 @@ def label_records(
     retry_delay: float = DEFAULT_RETRY_DELAY,
     max_retry_delay: float = DEFAULT_MAX_RETRY_DELAY,
     progress_interval: float = DEFAULT_PROGRESS_INTERVAL,
+    live_log: bool = False,
     split_filter: str | None = None,
 ) -> None:
     if prompt_version not in SYSTEM_PROMPTS:
@@ -472,6 +478,7 @@ def label_records(
                     retry_delay=retry_delay,
                     max_retry_delay=max_retry_delay,
                     progress_interval=progress_interval,
+                    live_log=live_log,
                     existing=existing,
                 )
             )
@@ -537,6 +544,10 @@ def main() -> None:
         "--progress-interval", type=float, default=DEFAULT_PROGRESS_INTERVAL,
         help="Seconds between progress updates (default: %(default)s)",
     )
+    parser.add_argument(
+        "--live-log", action="store_true",
+        help="Write terminal redraw controls to redirected stdout for viewing with tail -f",
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -558,6 +569,7 @@ def main() -> None:
             retry_delay=args.retry_delay,
             max_retry_delay=args.max_retry_delay,
             progress_interval=args.progress_interval,
+            live_log=args.live_log,
             split_filter=args.split,
         )
     except KeyboardInterrupt:

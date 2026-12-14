@@ -167,6 +167,27 @@ def test_endpoint_progress_shows_remaining_retry_time():
     assert "busy  retry in --" in state.progress_line(now=251, elapsed=242)
 
 
+def test_live_log_emits_independent_terminal_frames(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "labels.jsonl"
+    source.write_text(json.dumps({"id": "one", "split": "train", "source": "Technical text."}))
+
+    async def simplify(source, **kwargs):
+        return "Plain text."
+
+    monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
+    monkeypatch.setattr("sys.argv", [
+        "generate-pairs", "--input", str(source), "--output", str(output), "--live-log",
+    ])
+    main()
+
+    _, first, final = capsys.readouterr().out.split("\x1b[H\x1b[2J")
+    assert "Progress: 0/1 records" in first
+    assert "http://localhost:11434  busy" in first
+    assert "Progress: 1/1 records" in final
+    assert "1 succeeded  0 failed" in final
+
+
 def test_labeling_ignores_malformed_existing_output(tmp_path, monkeypatch):
     source = tmp_path / "source.jsonl"
     output = tmp_path / "labels.jsonl"

@@ -117,6 +117,17 @@ generate-pairs --input data/interim/abstracts.jsonl > generate-pairs.log 2>&1
 
 Follow the log in another terminal with `tail -f generate-pairs.log`.
 
+Add `--live-log` to refresh the progress panel in place when watching with `tail -f`. This
+writes terminal redraw controls to stdout. Redirect stderr separately to keep warnings in a
+plain-text log.
+
+```bash
+generate-pairs --input data/interim/abstracts.jsonl --live-log \
+  > generate-pairs.live.log 2> generate-pairs.errors.log
+```
+
+Watch the panel in another terminal with `tail -f generate-pairs.live.log`.
+
 The command writes labels to one JSONL file in completion order. HTTP errors and timeouts send
 the record back to the shared queue and put the endpoint on a retry delay. The delay starts at
 `--retry-delay` seconds (default 2), grows with the square of the consecutive failure count,
