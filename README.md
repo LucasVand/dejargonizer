@@ -239,9 +239,24 @@ Pass `--input`, `--model`, or `--output-dir` to override these choices. By defau
 model and tokenizer are saved to `artifacts/t5-small-pilot/`, with intermediate checkpoints
 under `checkpoint-*`.
 
+Training runs for up to four epochs with a learning rate of 0.0001, 5% warmup,
+and 0.01 weight decay. Steps count optimizer updates after gradient accumulation.
+Training logs loss every 50 steps and validates every 1,000 steps plus the final
+step. Validation uses a fixed seeded sample of up to 2,000 accepted validation pairs.
+Each check saves a checkpoint. Training keeps the best and latest checkpoints,
+stops after five consecutive checks without improvement, and exports the model
+with the lowest validation loss. Set `--patience 0` to disable early stopping.
+
+Every fifth scheduled check (5,000 steps by default), training generates outputs
+for the same 32 validation examples or fewer. It logs readability change, copy
+rate, empty output rate, and number preservation. SARI and MiniLM source similarity
+require model or metric downloads on first use. Unavailable tools produce warnings.
+These scores are for monitoring only. Set `--quality-every 0` to skip generation.
+
 ```bash
 train --input data/labeled/pilot.jsonl --output-dir artifacts/custom \
-  --epochs 2 --batch-size 2 --gradient-accumulation-steps 8
+  --epochs 4 --eval-steps 1000 --validation-size 2000 --quality-every 5 \
+  --batch-size 2 --gradient-accumulation-steps 8
 ```
 
 Use `--learning-rate` and `--seed` to adjust training. `--max-input-tokens` and
