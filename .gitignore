@@ -8,12 +8,13 @@ data/raw/
 data/interim/
 data/labeled/
 data/processed/
-artifacts/
 ollama/
 .env
 start.sh
 *.log
 
 !data/eval/
+
+artifacts/*
 !artifacts/t5-small/
 
