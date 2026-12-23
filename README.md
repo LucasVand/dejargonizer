@@ -390,6 +390,21 @@ Batch size is one. Set `--source-length` (default 512) and `--target-length`
 the fixed-length sequence each step without a KV cache. The runner uses greedy
 decoding, so results can differ from the project's four-beam `simplify` command.
 
+### Run the exported T5-small model from Swift on macOS
+
+From the repository root, install SentencePiece once and run the script with
+the Swift toolchain from Xcode or the Command Line Tools. Python is not required.
+
+```bash
+brew install sentencepiece
+swift scripts/simplify.swift "The participants exhibited increased fatigue."
+```
+
+The optional second argument is the export directory (default `artifacts/coreml`).
+The script calls `spm_encode` and `spm_decode` with the exported vocabulary and
+runs greedy decoding in Swift with Core ML's CPU and Neural Engine configuration.
+It compiles the two packages at startup, so command-line runtime includes setup.
+
 ### Benchmark Core ML and PyTorch
 
 Run each command separately on an idle machine. Both default to the same short
