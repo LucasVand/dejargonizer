@@ -89,14 +89,20 @@ def test_evaluation_devices(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
     assert evaluate.evaluation_devices("auto", 20) == [f"cuda:{i}" for i in range(4)]
     assert evaluate.evaluation_devices("cuda", 2) == ["cuda:0", "cuda:1"]
-    assert evaluate.evaluation_devices("cpu", 20) == ["cpu"]
+    assert evaluate.evaluation_devices("cpu", 20, 2) == ["cpu"]
+    assert evaluate.evaluation_devices("auto", 20, 2) == [f"cuda:{i}" for i in range(4)] * 2
+    assert evaluate.evaluation_devices("cuda", 5, 3)[4:] == ["cuda:0"]
+    with pytest.raises(ValueError, match="workers-per-gpu"):
+        evaluate.evaluation_devices("auto", 20, 0)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     assert evaluate.evaluation_devices("auto", 20) == ["cpu"]
     with pytest.raises(ValueError, match="no GPUs"):
         evaluate.evaluation_devices("cuda", 20)
 
 
-def test_parallel_evaluation_preserves_pair_alignment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gpu_count, replicas", [(2, 1), (1, 2), (4, 2)])
+def test_parallel_evaluation_preserves_pair_alignment(tmp_path, monkeypatch, gpu_count, replicas):
+    import torch
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -104,7 +110,7 @@ def test_parallel_evaluation_preserves_pair_alignment(tmp_path, monkeypatch):
     rows = [{"split": "test", "source": f"Source {i}.", "target": f"Target {i}."}
             for i in range(9)]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    monkeypatch.setattr(evaluate, "evaluation_devices", lambda *_: ["cuda:0", "cuda:1"])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: gpu_count)
     monkeypatch.setattr(evaluate, "ProcessPoolExecutor", lambda **kw: ThreadPoolExecutor(1))
     calls = []
     released = Event()
@@ -124,8 +130,8 @@ def test_parallel_evaluation_preserves_pair_alignment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(evaluate, "_generate", generate)
     monkeypatch.setattr(evaluate, "sari_score", score)
-    report = evaluate_file(path, "checkpoint")
+    report = evaluate_file(path, "checkpoint", workers_per_gpu=replicas)
     assert sorted(s for _, s in calls) == sorted(row["source"] for row in rows)
-    assert {device for device, _ in calls} == {"cuda:0", "cuda:1"}
+    assert {device for device, _ in calls} == {f"cuda:{i}" for i in range(gpu_count)}
     assert report["scored_pairs"] == 9
     assert report["model"] == report["reference"]

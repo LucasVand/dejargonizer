@@ -131,14 +131,17 @@ def read_test_pairs(path: Path) -> tuple[list[Pair], int]:
     return pairs, skipped
 
 
-def evaluation_devices(device: str, pair_count: int) -> list[str]:
+def evaluation_devices(device: str, pair_count: int, workers_per_gpu: int = 1) -> list[str]:
+    """Assign one device per worker, using every GPU before adding replicas."""
+    if workers_per_gpu < 1:
+        raise ValueError("--workers-per-gpu must be positive")
     if device not in ("auto", "cuda"):
         return [device]
     import torch
 
     count = torch.cuda.device_count()
     if count:
-        return [f"cuda:{i}" for i in range(min(count, pair_count))]
+        return [f"cuda:{i % count}" for i in range(min(count * workers_per_gpu, pair_count))]
     if device == "cuda":
         raise ValueError("CUDA requested but no GPUs are visible")
     return ["cpu"]
@@ -181,9 +184,9 @@ def _similarities(device, batch):
 
 
 def _dispatch(workers, function, tasks, *args):
-    """Keep one job in flight per device and return its original index."""
+    """Keep one job in flight per worker and return its original index."""
     if len(workers) == 1:
-        device = next(iter(workers))
+        device, _ = workers[0]
         for index, task in enumerate(tasks):
             yield index, function(device, task, *args)
         return
@@ -191,21 +194,22 @@ def _dispatch(workers, function, tasks, *args):
     remaining = enumerate(tasks)
     pending = {}
 
-    def submit(device):
+    def submit(worker):
+        device, executor = worker
         item = next(remaining, None)
         if item is not None:
             index, task = item
-            future = workers[device].submit(function, device, task, *args)
-            pending[future] = (index, device)
+            future = executor.submit(function, device, task, *args)
+            pending[future] = (index, worker)
 
-    for device in workers:
-        submit(device)
+    for worker in workers:
+        submit(worker)
     while pending:
         done, _ = wait(pending, return_when=FIRST_COMPLETED)
         for future in done:
-            index, device = pending.pop(future)
+            index, worker = pending.pop(future)
             result = future.result()
-            submit(device)
+            submit(worker)
             yield index, result
 
 
@@ -247,6 +251,7 @@ def evaluate_file(
     checkpoint: str | Path,
     *,
     device: str = "auto",
+    workers_per_gpu: int = 1,
     length_tolerance: float = 0.2,
     semantic: bool = False,
     semantic_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
@@ -254,18 +259,20 @@ def evaluate_file(
     if not 0 <= length_tolerance <= 1 or not 0 <= semantic_threshold <= 1:
         raise ValueError("Length tolerance and semantic threshold must be between 0 and 1")
     pairs, skipped = read_test_pairs(Path(input_path))
-    devices = evaluation_devices(device, len(pairs))
+    devices = evaluation_devices(device, len(pairs), workers_per_gpu)
     print(f"Loading {checkpoint} on {', '.join(devices)} for {len(pairs):,} test pairs", flush=True)
     with ExitStack() as stack:
-        workers = {device: None for device in devices}
+        workers = []
         if len(devices) > 1:
             # Spawn fresh CUDA contexts. Each process owns one model on one GPU.
             for name in devices:
-                workers[name] = stack.enter_context(ProcessPoolExecutor(
+                executor = stack.enter_context(ProcessPoolExecutor(
                     max_workers=1, mp_context=multiprocessing.get_context("spawn"),
                     initializer=_bind_device, initargs=(name,),
                 ))
+                workers.append((name, executor))
         else:
+            workers.append((devices[0], None))
             stack.callback(_generator.cache_clear)
             stack.callback(_encoder.cache_clear)
 
@@ -321,6 +328,8 @@ def main(*, default_input: str = "data/labeled/pilot.jsonl") -> None:
     parser.add_argument("--report", type=Path, default=Path("artifacts/test-evaluation.json"))
     parser.add_argument("--device", choices=("auto", "cuda", "cpu", "mps"), default="auto",
                         help="auto uses all visible CUDA GPUs, falling back to CPU")
+    parser.add_argument("--workers-per-gpu", type=int, default=1,
+                        help="Concurrent checkpoint copies per CUDA GPU (default: 1)")
     parser.add_argument("--length-tolerance", type=float, default=20, help="Length tolerance in percent")
     parser.add_argument("--semantic", action="store_true", help="Compare meaning with MiniLM")
     parser.add_argument("--semantic-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
@@ -330,7 +339,7 @@ def main(*, default_input: str = "data/labeled/pilot.jsonl") -> None:
             raise ValueError("Report must be different from the input file")
         args.report.parent.mkdir(parents=True, exist_ok=True)
         report = evaluate_file(
-            args.input, args.checkpoint, device=args.device,
+            args.input, args.checkpoint, device=args.device, workers_per_gpu=args.workers_per_gpu,
             length_tolerance=args.length_tolerance / 100,
             semantic=args.semantic, semantic_threshold=args.semantic_threshold,
         )
