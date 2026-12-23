@@ -1,0 +1,6 @@
+# Standalone export and verification environment for Apple silicon, Python 3.13
+coremltools==9.0
+torch==2.7.0
+transformers==4.57.6
+sentencepiece==0.2.3
+numpy==2.3.5

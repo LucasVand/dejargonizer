@@ -356,6 +356,43 @@ simplify "A core challenge of multi-robot interactions is collision avoidance"
 The checkpoint is loaded from `artifacts/t5-small-pilot`. Inference accepts up to 512 input
 tokens and generates up to 512 new tokens per rewrite.
 
+### Export T5 to Apple Core ML
+
+Copy the complete fine-tuned checkpoint directory to an Apple silicon Mac,
+including the tokenizer files. From the repository root, use a separate Python
+3.13 environment so Core ML Tools has its native macOS libraries.
+
+```bash
+python3.13 -m venv .venv/coreml
+.venv/coreml/bin/python -m pip install --only-binary=:all: -r requirements-coreml.txt
+PYTHONPATH=src .venv/coreml/bin/python -m dejargonizer.export_coreml \
+  --checkpoint artifacts/t5-small-pilot --output-dir artifacts/coreml
+PYTHONPATH=src .venv/coreml/bin/python -m dejargonizer.run_coreml \
+  --model-dir artifacts/coreml --plan "The participants exhibited increased fatigue."
+```
+
+Use a fresh output directory for each export. The two FP16 ML Programs target
+iOS 16 / macOS 13 or later. The optional `--plan` flag requires macOS 14.4 or
+later and shows preferred operation placement for CPU and Neural Engine.
+Operation counts do not measure time. Use Xcode’s Core ML performance report
+on the target device to check placement and speed.
+
+For an Apple app, add both packages to Xcode and bundle the tokenizer and
+`generation.json`. The Python runner demonstrates the host-side decoding loop.
+
+1. Prepend the saved prefix and tokenize with the exported T5 tokenizer.
+   Run `Encoder.mlpackage` once with padded Int32 `input_ids` and `attention_mask`.
+2. Start `decoder_ids` with the saved start ID and right-pad with the pad ID.
+   Call `Decoder.mlpackage` with these IDs, encoder `hidden_states`, the source
+   mask and a one-element Int32 `position` starting at zero.
+3. Select the next token from `logits`, append it to the decoder input, and
+   advance the position until EOS or the output limit. Decode the generated IDs.
+
+Batch size is one. Set `--source-length` (default 512) and `--target-length`
+(default 128) at export time. Shorter shapes reduce work. The decoder recomputes
+the fixed-length sequence each step without a KV cache. The runner uses greedy
+decoding, so results can differ from the project's four-beam `simplify` command.
+
 ### `prompt`
 
 Starts an interactive session with the same checkpoint.
