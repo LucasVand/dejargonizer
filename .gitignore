@@ -15,3 +15,5 @@ start.sh
 *.log
 
 !data/eval/
+!artifacts/t5-small
+

@@ -1,0 +1,8 @@
+Warning: data/labeled/pilot.jsonl already contains labels from v1 (19,996). New labels will use v2. Choose a fresh --output for a single-prompt file.
+Labeling complete: 19996/19996 records already labeled
+usage: generate-pairs [-h] [--input INPUT] [--output OUTPUT]
+                      [--split {train,validation,test} | --validation | --test]
+                      [--endpoints URL [URL ...]] [--model MODEL]
+                      [--prompt {v1,v2,v3}] [--temperature TEMPERATURE]
+                      [--max-tokens MAX_TOKENS] [--timeout TIMEOUT]
+generate-pairs: error: unrecognized arguments: \
