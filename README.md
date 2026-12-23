@@ -332,7 +332,12 @@ scores, sample standard deviations and counts. No predictions, original text,
 references, IDs or per-pair records are saved. Choose a different `--report` path
 to keep separate runs. Use `--semantic` for MiniLM similarity, `--semantic-threshold`
 to adjust its cutoff (0.70) and `--length-tolerance` for the length margin (20 percent).
-Evaluation uses CUDA when available and otherwise CPU. Override with `--device`.
+Run `evaluate` once, directly from the shell. It loads one checkpoint replica per
+visible CUDA GPU, assigns the next test pair to each free GPU, and combines results
+into one progress display and one report. Optional semantic scoring also distributes
+batches across GPUs. Each GPU must fit its own model. To restrict evaluation to
+two GPUs, use `CUDA_VISIBLE_DEVICES=0,1 evaluate`. Without CUDA the default is CPU.
+Use `--device cpu` or `--device mps` to override automatic selection.
 
 ### `simplify`
 

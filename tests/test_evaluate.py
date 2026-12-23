@@ -29,7 +29,7 @@ def test_cli_only_scores_accepted_test_and_saves_aggregate_metrics(tmp_path, mon
     model.simplify.side_effect = ["We use 5 tools.", ""]
     monkeypatch.setattr(evaluate, "Dejargonizer", Mock(return_value=model))
     monkeypatch.setattr(evaluate, "sari_score", lambda details: 42 if len(details) == 2 else 0)
-    monkeypatch.setattr(sys, "argv", ["evaluate", "--input", str(path), "--report", str(result)])
+    monkeypatch.setattr(sys, "argv", ["evaluate", "--device", "cpu", "--input", str(path), "--report", str(result)])
     evaluate.main()
     assert [c.args[0] for c in model.simplify.call_args_list] == [r["source"] for r in rows[-2:]]
     report = json.loads(result.read_text())
@@ -81,3 +81,51 @@ def test_evaluation_quality_detects_empty_and_unchanged_predictions():
 
     assert result["empty_prediction_rate"] == 0.5
     assert result["unchanged_prediction_rate"] == 0.5
+
+
+def test_evaluation_devices(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    assert evaluate.evaluation_devices("auto", 20) == [f"cuda:{i}" for i in range(4)]
+    assert evaluate.evaluation_devices("cuda", 2) == ["cuda:0", "cuda:1"]
+    assert evaluate.evaluation_devices("cpu", 20) == ["cpu"]
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    assert evaluate.evaluation_devices("auto", 20) == ["cpu"]
+    with pytest.raises(ValueError, match="no GPUs"):
+        evaluate.evaluation_devices("cuda", 20)
+
+
+def test_parallel_evaluation_preserves_pair_alignment(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "test.jsonl"
+    rows = [{"split": "test", "source": f"Source {i}.", "target": f"Target {i}."}
+            for i in range(9)]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.setattr(evaluate, "evaluation_devices", lambda *_: ["cuda:0", "cuda:1"])
+    monkeypatch.setattr(evaluate, "ProcessPoolExecutor", lambda **kw: ThreadPoolExecutor(1))
+    calls = []
+    released = Event()
+
+    def generate(device, source, checkpoint):
+        calls.append((device, source))
+        if source == "Source 0.":
+            assert released.wait(5)
+        if source == "Source 2.":
+            released.set()
+        return source.replace("Source", "Target")
+
+    def score(details):
+        assert [d["source"] for d in details] == [r["source"] for r in rows]
+        assert all(d["prediction"] == d["reference"] for d in details)
+        return 100
+
+    monkeypatch.setattr(evaluate, "_generate", generate)
+    monkeypatch.setattr(evaluate, "sari_score", score)
+    report = evaluate_file(path, "checkpoint")
+    assert sorted(s for _, s in calls) == sorted(row["source"] for row in rows)
+    assert {device for device, _ in calls} == {"cuda:0", "cuda:1"}
+    assert report["scored_pairs"] == 9
+    assert report["model"] == report["reference"]

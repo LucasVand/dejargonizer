@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import re
 import sys
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -127,17 +131,91 @@ def read_test_pairs(path: Path) -> tuple[list[Pair], int]:
     return pairs, skipped
 
 
-def add_similarity(details: list[dict], device: str, threshold: float) -> None:
+def evaluation_devices(device: str, pair_count: int) -> list[str]:
+    if device not in ("auto", "cuda"):
+        return [device]
+    import torch
+
+    count = torch.cuda.device_count()
+    if count:
+        return [f"cuda:{i}" for i in range(min(count, pair_count))]
+    if device == "cuda":
+        raise ValueError("CUDA requested but no GPUs are visible")
+    return ["cpu"]
+
+
+def _bind_device(device: str) -> None:
+    import torch
+
+    torch.set_num_threads(1)
+    if device.startswith("cuda"):
+        torch.cuda.set_device(device)
+
+
+@lru_cache(maxsize=1)
+def _generator(checkpoint, device):
+    return Dejargonizer(checkpoint, device=device)
+
+
+@lru_cache(maxsize=1)
+def _encoder(device):
     from sentence_transformers import SentenceTransformer
 
-    encoder = SentenceTransformer(DEFAULT_SIMILARITY_MODEL, device=device)
+    return SentenceTransformer(DEFAULT_SIMILARITY_MODEL, device=device)
+
+
+def _generate(device, source, checkpoint):
+    return _generator(checkpoint, device).simplify(source).strip()
+
+
+def _similarities(device, batch):
+    _generator.cache_clear()
+    encoder = _encoder(device)
+    originals = encode_full_texts(encoder, [item["source"] for item in batch])
+    return {
+        key: paired_cosine_similarity(
+            originals, encode_full_texts(encoder, [item[key] for item in batch])
+        )
+        for key in ("prediction", "reference")
+    }
+
+
+def _dispatch(workers, function, tasks, *args):
+    """Keep one job in flight per device and return its original index."""
+    if len(workers) == 1:
+        device = next(iter(workers))
+        for index, task in enumerate(tasks):
+            yield index, function(device, task, *args)
+        return
+
+    remaining = enumerate(tasks)
+    pending = {}
+
+    def submit(device):
+        item = next(remaining, None)
+        if item is not None:
+            index, task = item
+            future = workers[device].submit(function, device, task, *args)
+            pending[future] = (index, device)
+
+    for device in workers:
+        submit(device)
+    while pending:
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            index, device = pending.pop(future)
+            result = future.result()
+            submit(device)
+            yield index, result
+
+
+def add_similarity(details: list[dict], workers, threshold: float) -> None:
+    batches = (details[i:i + 32] for i in range(0, len(details), 32))
     with tqdm(total=len(details), desc="Semantic similarity", unit="pair") as progress:
-        for offset in range(0, len(details), 32):
-            batch = details[offset:offset + 32]
-            originals = encode_full_texts(encoder, [item["source"] for item in batch])
-            for key in ("prediction", "reference"):
-                targets = encode_full_texts(encoder, [item[key] for item in batch])
-                for item, score in zip(batch, paired_cosine_similarity(originals, targets)):
+        for index, scores in _dispatch(workers, _similarities, batches):
+            batch = details[index * 32:index * 32 + 32]
+            for key, values in scores.items():
+                for item, score in zip(batch, values):
                     item[key + "_metrics"].update(
                         semantic_similarity=score, below_semantic_threshold=score < threshold
                     )
@@ -176,30 +254,40 @@ def evaluate_file(
     if not 0 <= length_tolerance <= 1 or not 0 <= semantic_threshold <= 1:
         raise ValueError("Length tolerance and semantic threshold must be between 0 and 1")
     pairs, skipped = read_test_pairs(Path(input_path))
-    if device == "auto":
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Loading {checkpoint} on {device} for {len(pairs):,} test pairs", flush=True)
-    model = Dejargonizer(checkpoint, device=device)
-    details = []
-    for pair in tqdm(pairs, desc="Generating and scoring test predictions", unit="pair"):
-        prediction = model.simplify(pair.source).strip()
-        generated = replace(pair, target=prediction)
-        usable = generated.usable
-        details.append({
-            "source": pair.source,
-            "reference": pair.target, "prediction": prediction, "usable": usable,
-            "prediction_metrics": _pair_metrics(generated, length_tolerance) if usable else {},
-            "reference_metrics": _pair_metrics(pair, length_tolerance) if usable else {},
-        })
-    del model
-    matched = [item for item in details if item["usable"]]
+    devices = evaluation_devices(device, len(pairs))
+    print(f"Loading {checkpoint} on {', '.join(devices)} for {len(pairs):,} test pairs", flush=True)
+    with ExitStack() as stack:
+        workers = {device: None for device in devices}
+        if len(devices) > 1:
+            # Spawn fresh CUDA contexts. Each process owns one model on one GPU.
+            for name in devices:
+                workers[name] = stack.enter_context(ProcessPoolExecutor(
+                    max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_bind_device, initargs=(name,),
+                ))
+        else:
+            stack.callback(_generator.cache_clear)
+            stack.callback(_encoder.cache_clear)
+
+        details = [{} for _ in pairs]
+        jobs = _dispatch(workers, _generate, (p.source for p in pairs), checkpoint)
+        for index, prediction in tqdm(jobs, total=len(pairs), desc="Test predictions", unit="pair"):
+            pair = pairs[index]
+            generated = replace(pair, target=prediction)
+            usable = generated.usable
+            details[index] = {
+                "source": pair.source,
+                "reference": pair.target, "prediction": prediction, "usable": usable,
+                "prediction_metrics": _pair_metrics(generated, length_tolerance) if usable else {},
+                "reference_metrics": _pair_metrics(pair, length_tolerance) if usable else {},
+            }
+        matched = [item for item in details if item["usable"]]
+        if semantic and matched:
+            add_similarity(matched, workers, semantic_threshold)
     report = {
         "accepted_pairs": len(details), "skipped_test_pairs": skipped,
         "scored_pairs": len(matched), "failed_predictions": len(details) - len(matched),
     }
-    if semantic and matched:
-        add_similarity(matched, device, semantic_threshold)
     report["model"] = summarize(matched, "prediction_metrics")
     report["reference"] = summarize(matched, "reference_metrics")
     print("Scoring SARI against all accepted test references…", flush=True)
@@ -231,7 +319,8 @@ def main(*, default_input: str = "data/labeled/pilot.jsonl") -> None:
     parser.add_argument("--input", type=Path, default=default_input)
     parser.add_argument("--checkpoint", default="artifacts/t5-small-pilot")
     parser.add_argument("--report", type=Path, default=Path("artifacts/test-evaluation.json"))
-    parser.add_argument("--device", choices=("auto", "cuda", "cpu", "mps"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu", "mps"), default="auto",
+                        help="auto uses all visible CUDA GPUs, falling back to CPU")
     parser.add_argument("--length-tolerance", type=float, default=20, help="Length tolerance in percent")
     parser.add_argument("--semantic", action="store_true", help="Compare meaning with MiniLM")
     parser.add_argument("--semantic-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
