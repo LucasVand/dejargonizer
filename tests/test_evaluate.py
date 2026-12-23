@@ -1,13 +1,50 @@
+import json
+import sys
+from unittest.mock import Mock
+
 import pytest
 
+from dejargonizer import evaluate
 from dejargonizer.evaluate import _evaluation_quality, evaluate_file
 
 
-def test_evaluate_rejects_invalid_progress_interval(tmp_path):
+def test_no_accepted_test_rows(tmp_path):
     path = tmp_path / "pairs.jsonl"
-    path.write_text("")
-    with pytest.raises(ValueError, match="progress_interval"):
-        evaluate_file(path, "checkpoint", progress_interval=0)
+    path.write_text('{"split":"train"}\n{"split":"test","issues":["bad"]}\n')
+    with pytest.raises(ValueError, match="No accepted test"):
+        evaluate_file(path, "checkpoint")
+
+
+def test_cli_only_scores_accepted_test_and_saves_aggregate_metrics(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "pairs.jsonl"
+    result = tmp_path / "reports" / "scores.json"
+    rows = [
+        {"split": "train"}, {"split": "validation"}, {"source": "No split."},
+        {"split": "test", "issues": ["bad"]},
+        {"split": "test", "source": "We utilize 5 devices.", "target": "We use 5 devices."},
+        {"split": "test", "source": "The next study.", "target": "Another study."},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    model = Mock()
+    model.simplify.side_effect = ["We use 5 tools.", ""]
+    monkeypatch.setattr(evaluate, "Dejargonizer", Mock(return_value=model))
+    monkeypatch.setattr(evaluate, "sari_score", lambda details: 42 if len(details) == 2 else 0)
+    monkeypatch.setattr(sys, "argv", ["evaluate", "--input", str(path), "--report", str(result)])
+    evaluate.main()
+    assert [c.args[0] for c in model.simplify.call_args_list] == [r["source"] for r in rows[-2:]]
+    report = json.loads(result.read_text())
+    assert set(report) == {"model", "reference", "sari", "accepted_pairs", "skipped_test_pairs",
+                           "failed_predictions", "scored_pairs"}
+    assert report["failed_predictions"] == report["skipped_test_pairs"] == 1
+    assert report["sari"] == 42
+    for key in ("model", "reference"):
+        assert set(report[key]) == {"mean_metrics", "stddev_metrics", "metric_counts"}
+        assert report[key]["mean_metrics"]["numbers_match"] == 1
+        assert all(isinstance(v, (int, float)) or v is None
+                   for group in report[key].values() for v in group.values())
+    output = capsys.readouterr()
+    assert "100%" in output.err
+    assert "Reference" in output.out and "SARI: 42.00" in output.out
 
 
 def test_evaluation_quality_reports_readability_reduction_and_numbers():

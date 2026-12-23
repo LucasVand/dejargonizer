@@ -8,6 +8,7 @@ src/dejargonizer/evaluate_pairs.py
 src/dejargonizer/fetch_data.py
 src/dejargonizer/inference.py
 src/dejargonizer/labeling.py
+src/dejargonizer/monitor.py
 src/dejargonizer/prompt.py
 src/dejargonizer/quality.py
 src/dejargonizer/similarity.py
@@ -24,7 +25,9 @@ tests/test_evaluate.py
 tests/test_evaluate_pairs.py
 tests/test_inference.py
 tests/test_labeling.py
+tests/test_monitor.py
 tests/test_prompt.py
 tests/test_quality.py
 tests/test_similarity.py
+tests/test_train.py
 tests/test_verify_pairs.py

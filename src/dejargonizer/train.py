@@ -177,6 +177,12 @@ def train(
     class SimplificationTrainer(Seq2SeqTrainer):
         tools = None
 
+        def log(self, logs, *args, **kwargs):
+            # Expose the planned duration before the first checkpoint is written.
+            if "loss" in logs:
+                logs = {**logs, "max_steps": self.state.max_steps}
+            super().log(logs, *args, **kwargs)
+
         def evaluate(self, *args, **kwargs):
             metrics = super().evaluate(*args, **kwargs)
             if (quality_every and self.is_world_process_zero()
@@ -216,7 +222,7 @@ def train(
         metric_for_best_model="eval_loss",
         greater_is_better=False,
         prediction_loss_only=True,
-        report_to="none",
+        report_to="tensorboard",
     )
     trainer = SimplificationTrainer(
         model=t5,

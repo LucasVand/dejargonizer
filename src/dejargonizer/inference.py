@@ -42,12 +42,14 @@ def _device_memory_metrics(torch: object) -> dict[str, float]:
 
 
 class Dejargonizer:
-    def __init__(self, checkpoint: str | Path):
+    def __init__(self, checkpoint: str | Path, *, device: str | None = None):
         from transformers import T5ForConditionalGeneration, T5Tokenizer
 
         started = time.perf_counter()
         self.tokenizer = T5Tokenizer.from_pretrained(checkpoint)
         self.model = T5ForConditionalGeneration.from_pretrained(checkpoint)
+        if device:
+            self.model.to(device)
         self.model.eval()
         self.load_seconds = time.perf_counter() - started
         self.device = str(next(self.model.parameters()).device)
@@ -77,6 +79,7 @@ class Dejargonizer:
             truncation=True,
             max_length=max_input_tokens,
         )
+        inputs = {name: tensor.to(self.device) for name, tensor in inputs.items()}
         tokenization_seconds = time.perf_counter() - started
         input_tokens = int(inputs["input_ids"].shape[-1])
         if show_progress:

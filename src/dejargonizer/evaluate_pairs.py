@@ -211,6 +211,21 @@ def _pair_metrics(pair: Pair, length_tolerance: float) -> dict[str, Any]:
     }
 
 
+def summarize_metrics(metric_values: dict[str, list[float]]) -> dict[str, Any]:
+    return {
+        "mean_metrics": {
+            name: round(fmean(values), 6) if values else None
+            for name, values in metric_values.items()
+        },
+        "stddev_metrics": {
+            name: round(stdev(values), 6) if len(values) > 1 else None
+            for name, values in metric_values.items()
+            if values and not isinstance(values[0], bool)
+        },
+        "metric_counts": {name: len(values) for name, values in metric_values.items()},
+    }
+
+
 def evaluate_pair_files(
     paths: list[Path],
     *,
@@ -305,16 +320,7 @@ def evaluate_pair_files(
             "usable_shared_labels": usable,
             "failed_shared_labels": len(shared_keys) - usable,
             "issue_counts": dict(issues),
-            "mean_metrics": {
-                name: round(fmean(values), 6) if values else None
-                for name, values in metric_values.items()
-            },
-            "stddev_metrics": {
-                name: round(stdev(values), 6) if len(values) > 1 else None
-                for name, values in metric_values.items()
-                if values and not isinstance(values[0], bool)
-            },
-            "metric_counts": {name: len(values) for name, values in metric_values.items()},
+            **summarize_metrics(metric_values),
             "pairs": details,
         })
     report = {
@@ -346,14 +352,7 @@ def _format_metric(mean: float | None, deviation: float | None, style: str) -> s
     return formatted
 
 
-def _print_summary(report: dict[str, Any]) -> None:
-    print(
-        f"Scored {report['scored_sources']:,} of {report['shared_sources']:,} matched records "
-        "with usable labels in every run."
-    )
-    if differing := report["shared_ids_with_different_sources"]:
-        print(f"Warning: {differing:,} matching IDs have different source text across runs. "
-              "Scores use the original text from each run.")
+def metric_rows(report: dict[str, Any]):
     rows = (
         ("Rare words (source → label)", ("source_rare_word_rate", "target_rare_word_rate"), "p"),
         ("Rare words in easier edits", ("easier_replacement_rate",), "p"),
@@ -372,6 +371,18 @@ def _print_summary(report: dict[str, Any]) -> None:
             ("Semantic similarity to source", ("semantic_similarity",), ".3f"),
             (f"Semantic similarity below {semantic['threshold']:g}", ("below_semantic_threshold",), "p"),
         )
+    return rows
+
+
+def _print_summary(report: dict[str, Any]) -> None:
+    print(
+        f"Scored {report['scored_sources']:,} of {report['shared_sources']:,} matched records "
+        "with usable labels in every run."
+    )
+    if differing := report["shared_ids_with_different_sources"]:
+        print(f"Warning: {differing:,} matching IDs have different source text across runs. "
+              "Scores use the original text from each run.")
+    rows = metric_rows(report)
     runs = report["runs"]
     print()
     for index, run in enumerate(runs, start=1):
@@ -381,6 +392,10 @@ def _print_summary(report: dict[str, Any]) -> None:
         ["Failed or empty labels", *(f"{run['failed_shared_labels']:,}" for run in runs)],
         ["Unmatched sources", *(f"{run['unmatched_sources']:,}" for run in runs)],
     ]
+    print_metric_table(table, rows, runs)
+
+
+def print_metric_table(table, rows, runs):
     for label, names, style in rows:
         row = [label]
         for run in runs:

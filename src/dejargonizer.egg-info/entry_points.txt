@@ -16,6 +16,7 @@ evaluate = dejargonizer.evaluate:pilot_main
 evaluate-pairs = dejargonizer.evaluate_pairs:main
 fetch-data = dejargonizer.fetch_data:main
 generate-pairs = dejargonizer.labeling:main
+monitor = dejargonizer.monitor:main
 prompt = dejargonizer.prompt:main
 simplify = dejargonizer.inference:main
 train = dejargonizer.train:pilot_main

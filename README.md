@@ -262,6 +262,46 @@ train --input data/labeled/pilot.jsonl --output-dir artifacts/custom \
 Use `--learning-rate` and `--seed` to adjust training. `--max-input-tokens` and
 `--max-target-tokens` both default to 512. Hold out test pairs for final evaluation.
 
+### Monitor training over SSH
+
+In a second SSH session on the training machine, activate the same environment
+and run these commands from the project directory. The install is only needed
+once after updating the project.
+
+```bash
+python -m pip install -e .
+monitor --output-dir artifacts/t5-small-pilot
+```
+
+Use the same output directory as `train`. The dashboard follows the most recently
+updated TensorBoard run every five seconds. It plots training and validation loss
+by optimizer step and shows the best validation loss and latest quality metrics.
+New runs report the planned step count. Speed and ETA use up to ten recent logging
+intervals, so validation pauses can affect the estimate. Before the first log,
+the dashboard waits. If there are no events, it reads the latest valid checkpoint
+and updates only when checkpoints are saved.
+
+Press **g** to toggle utilization, VRAM and temperature for all GPUs reported by
+`nvidia-smi`, **r** to refresh or **q** to close the dashboard. Training continues
+independently. No web server or port forwarding is needed.
+
+### Monitor training with TensorBoard
+
+New training runs automatically write TensorBoard events under `<output-dir>/runs/`.
+If you installed the project before TensorBoard was added, run `python -m pip install -e .`
+in your training environment. In a second terminal on the training machine, run
+
+```bash
+tensorboard --logdir artifacts/t5-small-pilot/runs
+```
+
+Open [TensorBoard](http://localhost:6006) and select **Scalars**. Filter by
+`loss` to see `train/loss` and `eval/loss`. With the defaults, the first training
+point appears at step 50 and the first validation point at step 1,000, or at
+the final step for shorter runs. Generated metrics such as `eval/sari` appear
+after the first quality check. For a custom `--output-dir`, use its `runs`
+subdirectory instead. For a remote machine, forward port 6006 over SSH.
+
 ### `check-training-device`
 
 Shows which device Transformers will use for training and reports MPS and CUDA availability.
@@ -272,26 +312,27 @@ check-training-device
 
 ### `evaluate`
 
-Evaluates the saved model on accepted test pairs:
+Run `evaluate` to score `artifacts/t5-small-pilot` on `data/combined/pilot.jsonl`.
+Only rows explicitly marked `test` with no issues and usable source and target text
+are evaluated. Training, validation and unsplit rows are ignored.
 
 ```bash
-evaluate
+evaluate --input data/new/final-60k.jsonl --checkpoint artifacts/t5-small-pilot \
+  --report artifacts/test-evaluation.json --semantic
 ```
 
-It runs SARI and several quality checks on accepted test pairs in `data/combined/pilot.jsonl`.
-Pass `--input` to select another pair file. Generate any missing test pairs with
-`generate-pairs --input data/interim/abstracts.jsonl --test`. The JSON output includes:
+A progress bar tracks generation. The terminal compares the model with the reference
+simplifications using the same metrics as `evaluate-pairs`. The table uses matched
+usable outputs. Empty or unusable predictions count as failures and still contribute
+to SARI, which compares all predictions with their references. If the SARI metric
+cannot be loaded, its score is null and a warning appears in the terminal.
 
-- SARI for edit quality against the generated reference simplifications.
-- Source, prediction, and reference Flesch readability scores.
-- Readability improvement and average word counts.
-- Prediction word reduction percentage.
-- Source/prediction and reference/prediction word-overlap scores.
-- Source-number preservation rate, which helps detect changed or missing quantities.
-- Empty-prediction and unchanged-prediction rates.
-
-No single metric proves that a rewrite preserves meaning. Review examples with low number
-preservation or low reference overlap alongside the aggregate scores.
+The JSON report defaults to `artifacts/test-evaluation.json` and contains only aggregate
+scores, sample standard deviations and counts. No predictions, original text,
+references, IDs or per-pair records are saved. Choose a different `--report` path
+to keep separate runs. Use `--semantic` for MiniLM similarity, `--semantic-threshold`
+to adjust its cutoff (0.70) and `--length-tolerance` for the length margin (20 percent).
+Evaluation uses CUDA when available and otherwise CPU. Override with `--device`.
 
 ### `simplify`
 
