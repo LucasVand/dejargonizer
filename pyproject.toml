@@ -36,6 +36,8 @@ dependencies = [
 dev = ["pytest>=8,<9"]
 
 [project.scripts]
+benchmark-coreml = "dejargonizer.benchmark_coreml:main"
+benchmark-pytorch = "dejargonizer.benchmark_pytorch:main"
 export-coreml = "dejargonizer.export_coreml:main"
 run-coreml = "dejargonizer.run_coreml:main"
 fetch-data = "dejargonizer.fetch_data:main"

@@ -44,10 +44,26 @@ def test_coreml_decoding_stops_at_eos():
     ]
     config = dict(prefix="simplify: ", source_length=2, target_length=4, start_id=0,
                   pad_id=0, eos_id=1)
-    generate("test", tokenizer, encoder, decoder, config)
+    stats = {}
+    generate("test", tokenizer, encoder, decoder, config, metrics=stats)
+    assert stats["input_tokens"] == stats["decoder_steps"] == 2
+    assert stats["output_tokens"] == 1 and not stats["hit_limit"]
+    assert stats["latency_ms"] >= stats["first_step_ms"] >= stats["encoder_ms"]
     encoder.predict.assert_called_once()
     assert decoder.predict.call_count == 2
     second = decoder.predict.call_args.args[0]
     assert second["position"].tolist() == [1]
     assert second["decoder_ids"].tolist() == [[0, 2, 0, 0]]
     tokenizer.decode.assert_called_once_with([2], skip_special_tokens=True)
+
+
+def test_attention_mask_remains_finite_in_half_precision():
+    from dejargonizer.export_coreml import _FiniteAttentionMask
+
+    sentinel = torch.finfo(torch.float32).min
+    with _FiniteAttentionMask():
+        mask = torch.tensor([0., 1.]) * sentinel
+        causal = torch.full((2, 2), fill_value=sentinel)
+    assert torch.isfinite(causal.half()).all()
+    torch.testing.assert_close(mask.half().softmax(0).float(), torch.tensor([1., 0.]))
+    assert torch.full((1,), sentinel).item() == sentinel

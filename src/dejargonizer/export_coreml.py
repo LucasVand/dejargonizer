@@ -38,10 +38,26 @@ class Decoder(torch.nn.Module):
         return self.head(current * self.scale)
 
 
+class _FiniteAttentionMask(torch.overrides.TorchFunctionMode):
+    """Keep T5's float32 masking sentinel finite after conversion to FP16."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        # T5 multiplies its padding mask by float32.min. In FP16, 0 * -inf
+        # yields NaN on some backends. -10000 still gives zero softmax weight.
+        def finite(value):
+            if isinstance(value, float) and value == torch.finfo(torch.float32).min:
+                return -10000.0
+            return value
+
+        return func(*(finite(v) for v in args),
+                    **{k: finite(v) for k, v in (kwargs or {}).items()})
+
+
 def convert(module, inputs, output_name, path):
     import coremltools as ct
 
-    traced = torch.jit.trace(module.eval(), tuple(inputs.values()), check_trace=False)
+    with _FiniteAttentionMask():
+        traced = torch.jit.trace(module.eval(), tuple(inputs.values()), check_trace=False)
     program = ct.convert(
         traced, convert_to="mlprogram", minimum_deployment_target=ct.target.iOS16,
         inputs=[ct.TensorType(name=name, shape=tuple(value.shape), dtype=value.numpy().dtype.type)

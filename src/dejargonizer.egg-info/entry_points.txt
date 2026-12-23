@@ -1,4 +1,6 @@
 [console_scripts]
+benchmark-coreml = dejargonizer.benchmark_coreml:main
+benchmark-pytorch = dejargonizer.benchmark_pytorch:main
 check-overlap = dejargonizer.check_overlap:main
 check-similarity = dejargonizer.similarity:main
 check-training-device = dejargonizer.train:check_device

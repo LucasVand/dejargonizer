@@ -390,6 +390,39 @@ Batch size is one. Set `--source-length` (default 512) and `--target-length`
 the fixed-length sequence each step without a KV cache. The runner uses greedy
 decoding, so results can differ from the project's four-beam `simplify` command.
 
+### Benchmark Core ML and PyTorch
+
+Run each command separately on an idle machine. Both default to the same short
+input, two warm-ups and ten measured requests. Use `--text` for your own input,
+`--warmup` to change the warm-up count and `--runs` to collect more samples.
+Omit `--report` for terminal output only.
+
+```bash
+benchmark-coreml --compare --report artifacts/coreml-benchmark.json
+benchmark-pytorch --compare --report artifacts/pytorch-benchmark.json
+```
+
+- Core ML loads `artifacts/coreml`. Use `--compute-units ane` (default), `gpu`,
+  `cpu` or `all` to time one mode. The same option works with `run-coreml`.
+  Both `ane` and `gpu` permit CPU fallback. The `all` setting lets Core ML
+  choose placement. Older exports that return non-finite values on GPU or CPU
+  should be re-exported to a fresh directory with the updated FP16 mask handling.
+- PyTorch loads `artifacts/t5-small`. Use `--device cpu`, `--device mps` or
+  `--device cuda:0` when available. By default it picks the first available
+  accelerator, then CPU. Comparison tests each device individually.
+- Set `--model-dir` to change the model for either command. Both use greedy
+  decoding. PyTorch uses a KV cache and unpadded inputs. Core ML uses the
+  exported fixed shapes. Match PyTorch's `--max-tokens` (default 128) to the
+  Core ML target length when comparing different exports.
+
+Load time covers the tokenizer and model after library imports. First request
+time is shown separately. Measured latency includes tokenization, generation
+and decoding. First-step time includes encoding and the first token decision.
+Throughput counts generated tokens excluding EOS over total measured request
+time. Decoder steps include EOS. Compare output counts and limit hits alongside
+speed. These are single-request timings for the selected input. JSON reports
+contain performance statistics and machine information, with no generated text.
+
 ### `prompt`
 
 Starts an interactive session with the same checkpoint.

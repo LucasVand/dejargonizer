@@ -1,6 +1,9 @@
 README.md
 pyproject.toml
 src/dejargonizer/__init__.py
+src/dejargonizer/benchmark.py
+src/dejargonizer/benchmark_coreml.py
+src/dejargonizer/benchmark_pytorch.py
 src/dejargonizer/check_overlap.py
 src/dejargonizer/combine_pairs.py
 src/dejargonizer/evaluate.py
@@ -22,6 +25,7 @@ src/dejargonizer.egg-info/dependency_links.txt
 src/dejargonizer.egg-info/entry_points.txt
 src/dejargonizer.egg-info/requires.txt
 src/dejargonizer.egg-info/top_level.txt
+tests/test_benchmark.py
 tests/test_coreml.py
 tests/test_data.py
 tests/test_evaluate.py
