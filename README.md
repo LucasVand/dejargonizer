@@ -6,10 +6,12 @@ Google's `t5-small`, and evaluates the resulting model.
 
 ## Setup
 
-Run these commands from the repository root.
+Use Python 3.13 for the shared training, evaluation and export environment.
+On Apple silicon Macs this setup includes Core ML Tools. Linux installs skip
+the Mac-specific dependencies. Run these commands from the repository root.
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
 ```
@@ -357,17 +359,13 @@ tokens and generates up to 512 new tokens per rewrite.
 
 ### Export T5 to Apple Core ML
 
-Copy the complete fine-tuned checkpoint directory to an Apple silicon Mac,
-including the tokenizer files. From the repository root, use a separate Python
-3.13 environment so Core ML Tools has its native macOS libraries.
+On an Apple silicon Mac, activate the project environment from Setup. Point
+`--checkpoint` at the complete local model directory, including its tokenizer.
 
 ```bash
-python3.13 -m venv .venv/coreml
-.venv/coreml/bin/python -m pip install --only-binary=:all: -r requirements-coreml.txt
-PYTHONPATH=src .venv/coreml/bin/python -m dejargonizer.export_coreml \
-  --checkpoint artifacts/t5-small-pilot --output-dir artifacts/coreml
-PYTHONPATH=src .venv/coreml/bin/python -m dejargonizer.run_coreml \
-  --model-dir artifacts/coreml --plan "The participants exhibited increased fatigue."
+source .venv/bin/activate
+export-coreml --checkpoint artifacts/t5-small --output-dir artifacts/coreml
+run-coreml --model-dir artifacts/coreml --plan "The participants exhibited increased fatigue."
 ```
 
 Use a fresh output directory for each export. The two FP16 ML Programs target

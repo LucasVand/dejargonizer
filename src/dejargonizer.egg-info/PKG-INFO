@@ -12,6 +12,9 @@ Requires-Dist: sentencepiece<1,>=0.2
 Requires-Dist: sentence-transformers<6,>=3
 Requires-Dist: tqdm<5,>=4.66
 Requires-Dist: torch>=2.2
+Requires-Dist: torch==2.7.0; sys_platform == "darwin" and python_version == "3.13" and platform_machine == "arm64"
+Requires-Dist: coremltools==9.0; sys_platform == "darwin" and python_version == "3.13" and platform_machine == "arm64"
+Requires-Dist: numpy==2.3.5; sys_platform == "darwin" and python_version == "3.13" and platform_machine == "arm64"
 Requires-Dist: textual<9,>=1
 Requires-Dist: textual-plotext<2,>=1
 Requires-Dist: tensorboard<3,>=2.16

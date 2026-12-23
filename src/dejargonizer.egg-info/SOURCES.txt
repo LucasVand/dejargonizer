@@ -5,12 +5,14 @@ src/dejargonizer/check_overlap.py
 src/dejargonizer/combine_pairs.py
 src/dejargonizer/evaluate.py
 src/dejargonizer/evaluate_pairs.py
+src/dejargonizer/export_coreml.py
 src/dejargonizer/fetch_data.py
 src/dejargonizer/inference.py
 src/dejargonizer/labeling.py
 src/dejargonizer/monitor.py
 src/dejargonizer/prompt.py
 src/dejargonizer/quality.py
+src/dejargonizer/run_coreml.py
 src/dejargonizer/similarity.py
 src/dejargonizer/train.py
 src/dejargonizer/verify_pairs.py
@@ -20,6 +22,7 @@ src/dejargonizer.egg-info/dependency_links.txt
 src/dejargonizer.egg-info/entry_points.txt
 src/dejargonizer.egg-info/requires.txt
 src/dejargonizer.egg-info/top_level.txt
+tests/test_coreml.py
 tests/test_data.py
 tests/test_evaluate.py
 tests/test_evaluate_pairs.py

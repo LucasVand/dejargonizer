@@ -17,6 +17,9 @@ dependencies = [
   "sentence-transformers>=3,<6",
   "tqdm>=4.66,<5",
   "torch>=2.2",
+  "torch==2.7.0; sys_platform == 'darwin' and python_version == '3.13' and platform_machine == 'arm64'",
+  "coremltools==9.0; sys_platform == 'darwin' and python_version == '3.13' and platform_machine == 'arm64'",
+  "numpy==2.3.5; sys_platform == 'darwin' and python_version == '3.13' and platform_machine == 'arm64'",
   "textual>=1,<9",
   "textual-plotext>=1,<2",
   "tensorboard>=2.16,<3",
@@ -33,6 +36,8 @@ dependencies = [
 dev = ["pytest>=8,<9"]
 
 [project.scripts]
+export-coreml = "dejargonizer.export_coreml:main"
+run-coreml = "dejargonizer.run_coreml:main"
 fetch-data = "dejargonizer.fetch_data:main"
 check-overlap = "dejargonizer.check_overlap:main"
 generate-pairs = "dejargonizer.labeling:main"

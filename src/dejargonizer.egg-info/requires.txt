@@ -18,5 +18,10 @@ rouge-score<1,>=0.1
 textstat<1,>=0.7
 wordfreq<4,>=3.1
 
+[:sys_platform == "darwin" and python_version == "3.13" and platform_machine == "arm64"]
+torch==2.7.0
+coremltools==9.0
+numpy==2.3.5
+
 [dev]
 pytest<9,>=8
