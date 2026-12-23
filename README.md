@@ -117,9 +117,8 @@ generate-pairs --input data/interim/abstracts.jsonl > generate-pairs.log 2>&1
 
 Follow the log in another terminal with `tail -f generate-pairs.log`.
 
-Add `--live-log` to refresh the progress panel in place when watching with `tail -f`. This
-writes terminal redraw controls to stdout. Redirect stderr separately to keep warnings in a
-plain-text log.
+Add `--live-log` to refresh just the progress panel when watching with `tail -f`. Each status
+line uses one terminal row. Redirect stderr separately to keep warnings in a plain-text log.
 
 ```bash
 generate-pairs --input data/interim/abstracts.jsonl --live-log \

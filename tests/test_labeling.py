@@ -170,7 +170,10 @@ def test_endpoint_progress_shows_remaining_retry_time():
 def test_live_log_emits_independent_terminal_frames(tmp_path, monkeypatch, capsys):
     source = tmp_path / "source.jsonl"
     output = tmp_path / "labels.jsonl"
-    source.write_text(json.dumps({"id": "one", "split": "train", "source": "Technical text."}))
+    source.write_text("".join(
+        json.dumps({"id": str(i), "split": "train", "source": f"Technical text {i}."}) + "\n"
+        for i in range(4)
+    ))
 
     async def simplify(source, **kwargs):
         return "Plain text."
@@ -178,13 +181,19 @@ def test_live_log_emits_independent_terminal_frames(tmp_path, monkeypatch, capsy
     monkeypatch.setattr("dejargonizer.labeling._ollama_target", simplify)
     monkeypatch.setattr("sys.argv", [
         "generate-pairs", "--input", str(source), "--output", str(output), "--live-log",
+        "--endpoints", *(f"http://localhost:{port}" for port in range(11434, 11438)),
     ])
     main()
 
-    _, first, final = capsys.readouterr().out.split("\x1b[H\x1b[2J")
-    assert "Progress: 0/1 records" in first
+    log = capsys.readouterr().out
+    assert "\x1b[2J" not in log
+    _, first, final = log.rstrip("\n").split("\n")
+    assert first.count("\x1b[2K") == final.count("\x1b[2K") == 6
+    assert first.endswith("\x1b[5F\x1bM\x1b[?7h")
+    assert "\x1bM" not in final
+    assert "Progress: 0/4 records" in first
     assert "http://localhost:11434  busy" in first
-    assert "Progress: 1/1 records" in final
+    assert "Progress: 4/4 records" in final
     assert "1 succeeded  0 failed" in final
 
 

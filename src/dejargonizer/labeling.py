@@ -159,7 +159,7 @@ class _ProgressDisplay:
             self.stream.write(f"\x1b[{self._lines}F\x1b[J")
             self._lines = 0
 
-    def update(self, message: str) -> None:
+    def update(self, message: str, *, final: bool = False) -> None:
         self._clear()
         if self.interactive:
             size = shutil.get_terminal_size()
@@ -172,8 +172,15 @@ class _ProgressDisplay:
             if len(lines) < size.lines:
                 self._lines = len(lines)
         elif self.live_log:
-            # Start each frame at the top so a viewer can attach mid-run.
-            message = f"\x1b[H\x1b[2J{message}"
+            lines = message.splitlines()
+            # Use one log line per frame so tail can attach between complete frames.
+            # Disable terminal wrapping so each status line occupies exactly one row.
+            rows = "\x1bE".join(f"\x1b[2K{line}" for line in lines)
+            message = f"\r\x1b[?7l{rows}"
+            if not final:
+                # Rewind one extra row to account for the log's trailing newline.
+                message += f"\x1b[{len(lines) - 1}F\x1bM"
+            message += "\x1b[?7h"
         print(message, file=self.stream, flush=True)
 
     def notice(self, message: str) -> None:
@@ -292,10 +299,11 @@ async def _write_pending_labels(
     display = _ProgressDisplay(sys.stdout, progress_interval, live_log=live_log)
     next_update = started_at
 
-    def show_progress(now: float) -> None:
+    def show_progress(now: float, *, final: bool = False) -> None:
         elapsed = now - started_at
         summary = _performance_message(processed, total_pending, elapsed, existing=existing)
-        display.update("\n".join([summary, *(state.progress_line(now, elapsed) for state in states)]))
+        message = "\n".join([summary, *(state.progress_line(now, elapsed) for state in states)])
+        display.update(message, final=final)
 
     limits = httpx.Limits(max_connections=len(endpoints), max_keepalive_connections=len(endpoints))
     async with httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False) as client:
@@ -385,7 +393,7 @@ async def _write_pending_labels(
             for state in states:
                 state.busy = False
                 state.retry_at = 0.0
-            show_progress(time.monotonic())
+            show_progress(time.monotonic(), final=True)
 
 
 def label_records(
