@@ -405,6 +405,52 @@ The script calls `spm_encode` and `spm_decode` with the exported vocabulary and
 runs greedy decoding in Swift with Core ML's CPU and Neural Engine configuration.
 It compiles the two packages at startup, so command-line runtime includes setup.
 
+### Dejargonize microphone speech in real time from Swift
+
+`scripts/dejargonize_mic.swift` listens on the default microphone, transcribes on-device with
+Apple Speech, and rewrites technical speech with the Core ML T5 model in `artifacts/coreml`.
+It needs `sentencepiece` (`brew install sentencepiece`) and a Core ML export (see
+[Export T5 to Apple Core ML](#export-t5-to-apple-core-ml)). Both speech recognition and T5
+inference run locally; audio stays on the Mac unless you pass `--allow-network-speech`.
+
+```bash
+swift scripts/dejargonize_mic.swift
+swift scripts/dejargonize_mic.swift --show-original   # also print the raw transcript
+```
+
+On the first run the script compiles an optimized, ad-hoc signed binary with an embedded
+`Info.plist` into `~/Library/Caches/dejargonizer/bin` and re-executes it. That gives the tool
+its own entries in System Settings → Privacy & Security under Microphone and Speech
+Recognition (grant access if prompted) and keeps permissions working inside `tmux`. Later
+launches reuse that binary and cached `.mlmodelc` models in `~/Library/Caches/dejargonizer/coreml`,
+which load in about 0.15s. Pass `--no-bootstrap` to run directly inside the Swift interpreter.
+
+How the rolling context window works:
+
+- Uncommitted transcript words are kept in a window bounded by `--window-seconds` (default 20s)
+  and a token budget below the model's input limit. Committed or evicted words roll out and
+  late speech-recognition callbacks cannot re-emit them.
+- Silence pauses detected from microphone volume (`--pause-seconds`, default 0.5s), sentence-ending
+  punctuation, and size limits (`--max-chunk-seconds`, default 10s) commit stable phrases.
+  Each committed line is written once to stdout and never rewritten.
+- Between commits, the unfinished phrase is re-simplified into an updating `live ›` preview line
+  on stderr (one inference at a time, refreshed every `--refresh-seconds`, default 0.6s).
+- Recognition tasks rotate automatically (`--task-seconds`, default 45s) before Apple's per-task
+  time limit. A 1-second audio primer and overlap deduplication bridge context across rotations.
+
+Press Ctrl+C once to transcribe and simplify the remaining buffered speech before exiting;
+press it twice to quit immediately. Useful checks and options:
+
+```bash
+swift scripts/dejargonize_mic.swift --help
+swift scripts/dejargonize_mic.swift --self-test              # rolling-window checks + model check (no mic)
+swift scripts/dejargonize_mic.swift --duration 30            # stop automatically after 30s
+swift scripts/dejargonize_mic.swift --audio-file talk.wav    # stream a WAV/AIFF/CAF file instead of mic
+```
+
+Rewrites come from the same fine-tuned `t5-small` as `simplify`, so output quality depends on
+transcription accuracy and the model's limits on technical text. Review high-stakes rewrites.
+
 ### Benchmark Core ML and PyTorch
 
 Run each command separately on an idle machine. Both default to the same short
