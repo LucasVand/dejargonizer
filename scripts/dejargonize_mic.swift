@@ -726,14 +726,37 @@ final class RollingTranscriptWindow {
         cleanupCoverage()
     }
 
+    private static let danglingWords: Set<String> = [
+        "the", "a", "an", "of", "in", "on", "to", "and", "or", "for", "with", "by",
+        "from", "into", "about", "at", "as", "that", "which", "is", "are", "was", "were",
+    ]
+
     func nextChunk(now: TimeInterval, silenceDuration: TimeInterval, textStableDuration: TimeInterval,
                    maxChunkSeconds: TimeInterval, maxChunkTokens: Int) -> SpeechChunk? {
         guard !items.isEmpty else { return nil }
 
         if silenceDuration >= pauseSeconds {
-            let longSilence = silenceDuration >= max(pauseSeconds * 3, 1.4)
-            if longSilence || textStableDuration >= 0.25 { return makeChunk(count: items.count) }
-            return nil
+            if items.allSatisfy({ finishedTasks.contains($0.taskID) }) { return makeChunk(count: items.count) }
+            let longSilence = silenceDuration >= max(pauseSeconds * 2.5, 1.6)
+            if !longSilence, textStableDuration < 0.25 { return nil }
+
+            var count = items.count
+            if !longSilence {
+                // Never cut right after a dangling word like "in an" or "of".
+                while count > 0, Self.danglingWords.contains(normalizeWord(items[count - 1].text)) {
+                    count -= 1
+                }
+            }
+
+            let candidate = items.prefix(count)
+            let hasSentenceEnd = candidate.contains { isSentenceEnding($0.text) }
+            let enoughContent = count >= 5 || hasSentenceEnd
+
+            // Brief pauses with only 1-4 words are usually thinking breaths inside one sentence;
+            // hold them in context until speech continues or a real turn pause (>=1.6s) occurs.
+            if !enoughContent, !longSilence { return nil }
+            guard count > 0 else { return nil }
+            return makeChunk(count: count)
         }
 
         var lastSentence = -1
@@ -749,22 +772,24 @@ final class RollingTranscriptWindow {
         if !hitCap { return lastSentence >= 0 ? makeChunk(count: lastSentence + 1) : nil }
         guard lastConfirmed >= 0 else { return nil }
 
-        let functionWords: Set<String> = [
-            "of", "and", "or", "to", "in", "on", "for", "with", "by", "from",
-            "that", "which", "the", "a", "an", "is", "are", "was", "were", "as",
-        ]
         let minCandidate = lastConfirmed * 55 / 100
         var bestIndex = lastConfirmed
         var bestScore = -Double.infinity
         for j in minCandidate...lastConfirmed {
             let text = items[j].text
+            let norm = normalizeWord(text)
             let endsPunct = text.last.map { ",;:".contains($0) } ?? false
             var score = 10 * Double(j) / Double(max(1, lastConfirmed))
             if isSentenceEnding(text) { score += 60 } else if endsPunct { score += 18 }
-            if j + 1 < items.count, functionWords.contains(normalizeWord(items[j + 1].text)), !endsPunct { score -= 12 }
+            if Self.danglingWords.contains(norm), !endsPunct { score -= 12 }
+            if j + 1 < items.count, Self.danglingWords.contains(normalizeWord(items[j + 1].text)), !endsPunct { score -= 12 }
             if score > bestScore { bestScore = score; bestIndex = j }
         }
-        return makeChunk(count: bestIndex + 1)
+
+        // Avoid stranding a tiny 1-2 word orphan ("task") for the next chunk.
+        var chosenCount = bestIndex + 1
+        if items.count - chosenCount <= 2 { chosenCount = min(items.count, lastConfirmed + 1) }
+        return makeChunk(count: chosenCount)
     }
 
     func drainRemaining() -> SpeechChunk? {
@@ -1284,7 +1309,9 @@ final class LiveSession {
         lastPreviewInput = ""
         lastRefreshAt = -100
 
-        let text = simplified.flatMap { $0.isEmpty ? nil : $0 } ?? chunk.text
+        let rawWordCount = chunk.text.split(whereSeparator: { $0.isWhitespace }).count
+        let tinyUnpunctuated = rawWordCount < 3 && !chunk.text.contains(where: { ".?!".contains($0) })
+        let text = tinyUnpunctuated ? chunk.text : (simplified.flatMap { $0.isEmpty ? nil : $0 } ?? chunk.text)
         if let errorMessage {
             self.note("warning: simplification failed (\(errorMessage)); printed raw transcript for this chunk.")
         }
@@ -1447,16 +1474,16 @@ func runSelfTests(config: Config) throws {
     // 1. Pause commits whole phrase, advances commit state, and late partials never resurrect words.
     do {
         let window = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 0.6, tokenCounter: estimateTokens)
-        window.ingest(taskID: 1, rawWords: ["the", "assay", "measured", "fatigue"], isFinal: false, referenceTime: 1)
+        window.ingest(taskID: 1, rawWords: ["the", "assay", "measured", "severe", "fatigue"], isFinal: false, referenceTime: 1)
         try expect(window.nextChunk(now: 1.2, silenceDuration: 0.1, textStableDuration: 1.0, maxChunkSeconds: 10, maxChunkTokens: 80) == nil,
                    "volatile phrase should not commit during continuous speech")
         try expect(window.nextChunk(now: 1.5, silenceDuration: 0.6, textStableDuration: 0.05, maxChunkSeconds: 10, maxChunkTokens: 80) == nil,
                    "pause must wait while ASR is still transcribing pre-pause speech")
         let chunk = window.nextChunk(now: 2.0, silenceDuration: 0.7, textStableDuration: 0.7, maxChunkSeconds: 10, maxChunkTokens: 80)
-        try expect(chunk?.text == "the assay measured fatigue", "pause should commit full phrase, got \(String(describing: chunk?.text))")
+        try expect(chunk?.text == "the assay measured severe fatigue", "pause should commit full phrase, got \(String(describing: chunk?.text))")
         window.commit(chunk!)
         try expect(window.isEmpty, "committed words should leave the uncommitted window")
-        window.ingest(taskID: 1, rawWords: ["the", "assay", "measured", "fatigue", "today"], isFinal: false, referenceTime: 2.2)
+        window.ingest(taskID: 1, rawWords: ["the", "assay", "measured", "severe", "fatigue", "today"], isFinal: false, referenceTime: 2.2)
         try expect(window.activeText() == "today", "late partial resurrected committed words: \(window.activeText())")
     }
 
@@ -1517,19 +1544,43 @@ func runSelfTests(config: Config) throws {
         try expect(window.activeText() == "the nitric oxide synthase activity", "late task-1 overlap broke stitch: \(window.activeText())")
     }
 
-    // 5b. Pause waits for ASR to finish a trailing word fragment ("macro" -> "macrophages") before committing.
+    // 5b. Thinking pauses mid-sentence ("Deferred", "in an") do not shred one sentence into 1-word chunks.
     do {
-        let window = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 0.4, tokenCounter: estimateTokens)
-        window.ingest(taskID: 1, rawWords: ["in", "mirror", "macro"], isFinal: false, referenceTime: 1.2)
-        let early = window.nextChunk(now: 1.5, silenceDuration: 0.3, textStableDuration: 0.05, maxChunkSeconds: 10, maxChunkTokens: 80)
-        try expect(early == nil, "should wait while ASR is still finishing trailing word")
-        let mid = window.nextChunk(now: 1.6, silenceDuration: 0.5, textStableDuration: 0.1, maxChunkSeconds: 10, maxChunkTokens: 80)
-        try expect(mid == nil, "should wait while a partial burst is actively changing text")
-        window.ingest(taskID: 1, rawWords: ["in", "mirror", "macrophages"], isFinal: false, referenceTime: 1.6)
-        let c1 = window.nextChunk(now: 2.0, silenceDuration: 0.6, textStableDuration: 0.3, maxChunkSeconds: 10, maxChunkTokens: 80)
-        try expect(c1?.text == "in mirror macrophages", "expected completed phrase after settle: \(String(describing: c1?.text))")
-        if let c1 { window.commit(c1) }
-        try expect(window.isEmpty, "window should be empty after phrase commit")
+        let window = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 0.5, tokenCounter: estimateTokens)
+        window.ingest(taskID: 1, rawWords: ["Deferred"], isFinal: false, referenceTime: 1.0)
+        try expect(window.nextChunk(now: 1.6, silenceDuration: 0.6, textStableDuration: 0.5, maxChunkSeconds: 10, maxChunkTokens: 80) == nil,
+                   "1-word fragment must not commit on a short pause")
+
+        window.ingest(taskID: 1, rawWords: ["Deferred", "interrupt", "handling"], isFinal: false, referenceTime: 1.7)
+        try expect(window.nextChunk(now: 2.4, silenceDuration: 0.6, textStableDuration: 0.5, maxChunkSeconds: 10, maxChunkTokens: 80) == nil,
+                   "3-word fragment must not commit on a short pause")
+
+        // Speaker continues: dangling "in an" should never be committed as a standalone fragment either.
+        window.ingest(taskID: 1, rawWords: ["Deferred", "interrupt", "handling", "in", "an"], isFinal: false, referenceTime: 2.5)
+        let dangling = window.nextChunk(now: 3.2, silenceDuration: 0.6, textStableDuration: 0.5, maxChunkSeconds: 10, maxChunkTokens: 80)
+        try expect(dangling == nil || !dangling!.text.hasSuffix("in") && !dangling!.text.contains("in an"),
+                   "dangling 'in an' should be held back: \(String(describing: dangling?.text))")
+
+        let full = ["Deferred", "interrupt", "handling", "in", "an", "ISR", "task", "keeps", "routines", "deterministic"]
+        window.ingest(taskID: 1, rawWords: full, isFinal: false, referenceTime: 3.3)
+        let committed = window.nextChunk(now: 4.0, silenceDuration: 0.6, textStableDuration: 0.5, maxChunkSeconds: 10, maxChunkTokens: 80)
+        try expect(committed?.text == full.joined(separator: " "), "full sentence should commit together, got \(String(describing: committed?.text))")
+    }
+
+    // Long silence still commits a genuine short utterance, while a cap split absorbs 1-word orphans.
+    do {
+        let window = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 0.5, tokenCounter: estimateTokens)
+        window.ingest(taskID: 1, rawWords: ["stop", "now"], isFinal: false, referenceTime: 1)
+        let shortChunk = window.nextChunk(now: 3, silenceDuration: 1.8, textStableDuration: 1.5, maxChunkSeconds: 10, maxChunkTokens: 80)
+        try expect(shortChunk?.text == "stop now", "genuine short phrase after long silence should commit")
+
+        let capWindow = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 5, tokenCounter: estimateTokens)
+        let words = (0..<14).map { "w\($0)" }
+        capWindow.ingest(taskID: 1, rawWords: words, isFinal: false, referenceTime: 0)
+        capWindow.markTaskFinished(1, referenceTime: 0.2)
+        let capped = capWindow.nextChunk(now: 12, silenceDuration: 0.1, textStableDuration: 0, maxChunkSeconds: 10, maxChunkTokens: 80)
+        if let capped { capWindow.commit(capped) }
+        try expect(capWindow.isEmpty, "cap split stranded a tiny orphan tail: \(capWindow.activeText())")
     }
 
     // 5c. At a size cap, split near a clause boundary inside the allowed span, not on an early comma.
@@ -1565,6 +1616,37 @@ func runSelfTests(config: Config) throws {
         let h4 = ["The", "spectral", "assay", "quantified", "nitric", "oxide", "in", "cells", "we", "observed", "that"]
         window2.ingest(taskID: 1, rawWords: h4, isFinal: false, referenceTime: 1.8)
         try expect(window2.activeText() == "we observed that", "expected growing tail 'we observed that', got '\(window2.activeText())'")
+    }
+
+    // 5e. End-to-end simulated speaker pausing mid-sentence -> one cohesive chunk, not 1-word shards.
+    do {
+        let window = RollingTranscriptWindow(windowSeconds: 20, maxWindowTokens: 200, pauseSeconds: 0.5, tokenCounter: estimateTokens)
+        let sentence = ["Deferred", "interrupt", "handling", "in", "an", "ISR", "task", "keeps", "routines", "deterministic",
+                        "by", "pushing", "heavy", "work", "out", "of", "hardware", "context", "into", "schedules"]
+        // Word availability timeline with ~0.7s thinking pauses after words 1, 3, and 5.
+        let arrivalTime: [TimeInterval] = [0.5, 1.2, 1.45, 2.2, 2.4, 3.1, 3.35, 3.6, 3.85, 4.1, 4.35, 4.6, 4.85, 5.1, 5.35, 5.6, 5.85, 6.1, 6.35, 6.6]
+        var emittedChunks: [String] = []
+        var lastSeenJoined = ""
+        var lastChange: TimeInterval = 0
+        var now: TimeInterval = 0
+        while now <= 9.0 {
+            let count = arrivalTime.filter { $0 <= now }.count
+            let words = Array(sentence.prefix(count))
+            let joined = words.joined(separator: " ")
+            if joined != lastSeenJoined { lastSeenJoined = joined; lastChange = now }
+            if count > 0 { window.ingest(taskID: 1, rawWords: words, isFinal: false, referenceTime: now) }
+            let lastSpeech = arrivalTime.filter { $0 <= now }.last ?? 0
+            let silence = now - lastSpeech
+            if let chunk = window.nextChunk(now: now, silenceDuration: silence, textStableDuration: now - lastChange,
+                                            maxChunkSeconds: 10, maxChunkTokens: 80) {
+                window.commit(chunk)
+                emittedChunks.append(chunk.text)
+            }
+            now += 0.1
+        }
+        try expect(emittedChunks.count == 1, "expected one cohesive sentence chunk, got \(emittedChunks.count): \(emittedChunks)")
+        try expect(emittedChunks.first?.contains("schedules") == true && emittedChunks.first?.hasPrefix("Deferred") == true,
+                   "committed sentence incomplete: \(emittedChunks)")
     }
 
     // 6. Core ML + SentencePiece end-to-end check when export exists.

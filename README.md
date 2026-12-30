@@ -430,9 +430,13 @@ How the rolling context window works:
 - Uncommitted transcript words are kept in a window bounded by `--window-seconds` (default 20s)
   and a token budget below the model's input limit. Committed or evicted words roll out and
   late speech-recognition callbacks cannot re-emit them.
-- Silence pauses detected from microphone volume (`--pause-seconds`, default 0.5s), sentence-ending
-  punctuation, and size limits (`--max-chunk-seconds`, default 10s) commit stable phrases.
-  Each committed line is written once to stdout and never rewritten.
+- Sentence-ending punctuation, size limits (`--max-chunk-seconds`, default 10s), and silence pauses
+  detected from microphone volume (`--pause-seconds`, default 0.5s) commit stable phrases. Brief
+  pauses with fewer than 5 words or ending in a dangling word (`"in an"`, `"of"`) stay in the window
+  so one sentence spoken with thinking pauses is not split into tiny fragments (unless the pause
+  lasts 1.6s+, marking a real end of turn). Very short unpunctuated fragments are printed verbatim
+  instead of sent to T5, which tends to hallucinate on 1-2 word inputs. Each committed line is
+  written once to stdout and never rewritten.
 - Between commits, the unfinished phrase is re-simplified into an updating `live ›` preview line
   on stderr (one inference at a time, refreshed every `--refresh-seconds`, default 0.6s).
 - Recognition tasks rotate automatically (`--task-seconds`, default 45s) before Apple's per-task
