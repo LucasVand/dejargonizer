@@ -448,6 +448,17 @@ swift scripts/dejargonize_mic.swift --duration 30            # stop automaticall
 swift scripts/dejargonize_mic.swift --audio-file talk.wav    # stream a WAV/AIFF/CAF file instead of mic
 ```
 
+If nothing appears while you speak:
+
+- Run `swift scripts/dejargonize_mic.swift --verbose`. Every two seconds it logs microphone
+  peak RMS (`peakRMS`), plus raw recognized words as `window=[...]` and any speech errors.
+  `peakRMS` above roughly `0.02` while talking means audio is reaching the script; zero or near-zero
+  levels point to input device, input volume, or Microphone permission settings.
+- Check System Settings → Privacy & Security → Microphone and Speech Recognition (look for
+  `dejargonize-mic` or your terminal) and System Settings → Sound → Input for the active microphone.
+- Live previews use rolling context and take about a second of speech before appearing; phrases
+  commit on pauses of about `--pause-seconds` (default 0.5s) or at size limits.
+
 Rewrites come from the same fine-tuned `t5-small` as `simplify`, so output quality depends on
 transcription accuracy and the model's limits on technical text. Review high-stakes rewrites.
 

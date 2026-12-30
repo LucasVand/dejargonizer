@@ -184,9 +184,12 @@ func isSentenceEnding(_ text: String) -> Bool {
 }
 
 func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-    guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: max(buffer.frameLength, 1)) else {
+    guard buffer.frameLength > 0,
+          let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
         return nil
     }
+    // Set frameLength BEFORE reading dst mDataByteSize: a fresh buffer has byteSize 0 until then.
+    copy.frameLength = buffer.frameLength
     let src = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
     let dst = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
     for i in 0..<min(src.count, dst.count) {
@@ -194,9 +197,7 @@ func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         if count > 0, let source = src[i].mData, let target = dst[i].mData {
             memcpy(target, source, Int(count))
         }
-        dst[i].mDataByteSize = count
     }
-    copy.frameLength = buffer.frameLength
     return copy
 }
 
@@ -906,6 +907,9 @@ final class LiveSession {
     private var sampleRate: Double = 48000
     private var audioClock: TimeInterval = 0
     private var lastSpeechAudioTime: TimeInterval = -10
+    private var micPeakRMS: Float = 0
+    private var lastVerboseLevelLog: TimeInterval = 0
+    private var warnedSilentMic = false
     private var ring: [(startTime: TimeInterval, buffer: AVAudioPCMBuffer)] = []
 
     private var currentTask: ActiveTask?
@@ -926,6 +930,7 @@ final class LiveSession {
     private var finished = false
     private var interruptCount = 0
     private var commitInFlight = false
+    private var commitEpoch = 0 // increments on each committed chunk to invalidate stale previews
     private var previewInFlight = false
     private var lastPreviewInput = ""
     private var lastRefreshAt: TimeInterval = -100
@@ -937,6 +942,11 @@ final class LiveSession {
     private lazy var stdoutIsTTY = isatty(STDOUT_FILENO) != 0
 
     init(config: Config) { self.config = config }
+
+    private func note(_ message: String) {
+        clearLivePreview()
+        stderrWrite(message)
+    }
 
     func run() {
         do {
@@ -950,7 +960,7 @@ final class LiveSession {
                 windowSeconds: config.windowSeconds, maxWindowTokens: loaded.windowTokenBudget,
                 pauseSeconds: config.pauseSeconds, tokenCounter: estimateTokens
             )
-            stderrWrite(String(format: "Model ready in %.2fs (%@). Rolling context: %.0fs window, max %.0fs per chunk.",
+            self.note(String(format: "Model ready in %.2fs (%@). Rolling context: %.0fs window, max %.0fs per chunk.",
                                Date().timeIntervalSince(loadStart), config.computeUnits, config.windowSeconds, config.maxChunkSeconds))
 
             startedAt = Date()
@@ -1027,7 +1037,7 @@ final class LiveSession {
         tapInstalled = true
         engine.prepare()
         try engine.start()
-        stderrWrite("Listening on microphone (locale \(config.locale))… Press Ctrl+C to stop.")
+        self.note("Listening on microphone (locale \(config.locale))… Press Ctrl+C to stop.")
     }
 
     private func startAudioFile(_ path: String) throws {
@@ -1038,7 +1048,7 @@ final class LiveSession {
         sampleRate = format.sampleRate
 
         startTask(primer: [])
-        stderrWrite("Streaming \(url.lastPathComponent) at realtime pace (no microphone).")
+        self.note("Streaming \(url.lastPathComponent) at realtime pace (no microphone).")
         let stopLock = self.stopLock
         fileFeedQueue.async { [weak self] in
             guard let self else { return }
@@ -1098,6 +1108,11 @@ final class LiveSession {
         ring.append((audioClock, buffer))
         let bufferStart = audioClock
         audioClock += Double(buffer.frameLength) / sampleRate
+        if let channel = buffer.floatChannelData {
+            var peak: Float = 0
+            vDSP_maxmgv(channel[0], 1, &peak, vDSP_Length(buffer.frameLength))
+            micPeakRMS = max(micPeakRMS, peak)
+        }
         if let voiceOffset = lastVoiceEndOffset(in: buffer, threshold: Float(config.vadThreshold)) {
             lastSpeechAudioTime = max(lastSpeechAudioTime, bufferStart + voiceOffset)
         }
@@ -1125,14 +1140,14 @@ final class LiveSession {
             window.ingest(taskID: taskID, rawWords: words, isFinal: result.isFinal, referenceTime: audioClock)
             if window.activeText() != textBefore { lastWindowChangeAt = Date() }
             if config.verbose {
-                stderrWrite(String(format: "  [asr t=%.2f task=%d final=%d words=%d] tail=[%@] window=[%@]",
+                self.note(String(format: "  [asr t=%.2f task=%d final=%d words=%d] tail=[%@] window=[%@]",
                                    audioClock, taskID, result.isFinal ? 1 : 0, words.count,
                                    words.suffix(8).joined(separator: " "), String(window.activeText().suffix(120))))
             }
             if !words.isEmpty { consecutiveEarlyFailures = 0 }
         }
-        if let error, config.verbose {
-            stderrWrite("  [asr task=\(taskID) error] \(error.localizedDescription)")
+        if let error {
+            self.note("  [speech error task=\(taskID)] \(error.localizedDescription)")
         }
 
         guard result?.isFinal == true || error != nil else { return }
@@ -1151,7 +1166,7 @@ final class LiveSession {
                     }
                 }
                 startTask(primer: primerBuffers(endingAt: audioClock))
-                stderrWrite("↻ Restarted speech task\(error != nil ? " after recognizer error" : " on utterance end").")
+                if error == nil { self.note("↻ Restarted speech task on utterance end.") }
             }
         } else {
             previousTasks.removeValue(forKey: taskID)
@@ -1168,7 +1183,7 @@ final class LiveSession {
         currentTask = nil
         endAudioOnce(retiring)
         startTask(primer: primerBuffers(endingAt: audioClock))
-        stderrWrite("↻ Rotated speech task at \(Int(audioClock))s (rolling context preserved).")
+        self.note("↻ Rotated speech task at \(Int(audioClock))s (rolling context preserved).")
     }
 
     private func tick() {
@@ -1188,6 +1203,15 @@ final class LiveSession {
                 finishDrain()
             }
             return
+        }
+
+        if !warnedSilentMic, config.audioFile == nil, audioClock >= 4, micPeakRMS < 0.0005 {
+            warnedSilentMic = true
+            self.note("⚠ Microphone signal is silent/zero after 4s. Check System Settings → Sound → Input (input volume, correct mic) and Privacy & Security → Microphone.")
+        }
+        if config.verbose, audioClock - lastVerboseLevelLog >= 2 {
+            lastVerboseLevelLog = audioClock
+            self.note(String(format: "  [mic t=%.1fs peakRMS=%.4f windowWords=%d]", audioClock, micPeakRMS, window.activeText().split(separator: " ").count))
         }
 
         if config.duration > 0, nowWall.timeIntervalSince(startedAt) >= config.duration {
@@ -1214,12 +1238,15 @@ final class LiveSession {
                 lastPreviewInput = text
                 lastRefreshAt = audioClock
                 previewInFlight = true
+                let epoch = commitEpoch
                 inferenceQueue.async { [weak self] in
                     guard let self else { return }
                     let simplified = try? self.simplifier.simplify(text)
                     self.queue.async {
                         self.previewInFlight = false
-                        guard !self.isDraining, !self.finished, self.window.activeText() == text,
+                        // Show latest completed preview as long as no new chunk was committed meanwhile;
+                        // requiring window text to be identical dropped previews during continuous speech.
+                        guard !self.isDraining, !self.finished, self.commitEpoch == epoch,
                               let simplified, !simplified.isEmpty else { return }
                         self.showLivePreview(simplified)
                     }
@@ -1231,7 +1258,7 @@ final class LiveSession {
     private func launchCommit(_ chunk: SpeechChunk) {
         commitInFlight = true
         if config.verbose {
-            stderrWrite(String(format: "  [commit t=%.2f] %@", audioClock, chunk.text))
+            self.note(String(format: "  [commit t=%.2f] %@", audioClock, chunk.text))
         }
         clearLivePreview()
         inferenceQueue.async { [weak self] in
@@ -1252,13 +1279,14 @@ final class LiveSession {
     private func finishCommit(chunk: SpeechChunk, simplified: String?, errorMessage: String?) {
         clearLivePreview()
         window.commit(chunk)
+        commitEpoch += 1
         commitInFlight = false
         lastPreviewInput = ""
         lastRefreshAt = -100
 
         let text = simplified.flatMap { $0.isEmpty ? nil : $0 } ?? chunk.text
         if let errorMessage {
-            stderrWrite("warning: simplification failed (\(errorMessage)); printed raw transcript for this chunk.")
+            self.note("warning: simplification failed (\(errorMessage)); printed raw transcript for this chunk.")
         }
         printCommitted(text, original: chunk.text)
 
@@ -1316,7 +1344,7 @@ final class LiveSession {
         drainStartedAt = Date()
         lastWindowChangeAt = Date()
         clearLivePreview()
-        stderrWrite("Stopping (\(reason)); finishing remaining speech…")
+        self.note("Stopping (\(reason)); finishing remaining speech…")
 
         setFileFeedStopped()
         if tapInstalled, let engine {
@@ -1357,7 +1385,7 @@ final class LiveSession {
         timer?.cancel()
         timer = nil
         cleanup()
-        stderrWrite(String(format: "Done. %d simplified chunk%@ from %.1fs of audio.", committedChunks, committedChunks == 1 ? "" : "s", audioClock))
+        self.note(String(format: "Done. %d simplified chunk%@ from %.1fs of audio.", committedChunks, committedChunks == 1 ? "" : "s", audioClock))
         exit(0)
     }
 
@@ -1384,6 +1412,11 @@ private func expect(_ condition: Bool, _ message: String) throws {
     if !condition { throw TestFailure(description: message) }
 }
 
+private func requireValue<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else { throw TestFailure(description: message) }
+    return value
+}
+
 func runSelfTests(config: Config) throws {
     try expect(joinWords(["hello", ",", "world", "."]) == "hello, world.", "punctuation spacing failed")
     try expect(joinWords(["we", "'re", "(", "ready", ")"]) == "we're (ready)", "contraction joining failed")
@@ -1403,6 +1436,12 @@ func runSelfTests(config: Config) throws {
         silentBuf.frameLength = AVAudioFrameCount(half)
         memset(silentBuf.floatChannelData![0], 0, half * MemoryLayout<Float>.size)
         try expect(lastVoiceEndOffset(in: silentBuf, threshold: 0.012) == nil, "pure silence buffer must return nil")
+
+        // Microphone tap buffers must copy their actual PCM samples, not zero-length byte ranges.
+        let copied = try requireValue(copyPCMBuffer(loudBuf), "copyPCMBuffer returned nil")
+        try expect(copied.frameLength == loudBuf.frameLength, "copied frameLength mismatch")
+        try expect(copied.floatChannelData![0][10] == 0.2 && copied.floatChannelData![0][half + 10] == 0,
+                   "copyPCMBuffer did not copy PCM samples accurately")
     }
 
     // 1. Pause commits whole phrase, advances commit state, and late partials never resurrect words.
